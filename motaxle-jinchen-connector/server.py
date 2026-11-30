@@ -13,12 +13,13 @@ import threading
 from datetime import datetime
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from connector.poc import ConfigError, Connector, LOG_FILE_ERROR_MESSAGE
 import connector.inbox as inbox_folders
+from connector import counts as counts_view
 from connector import exceptions as exception_view
 from connector.inbox import copy_samples, list_inbox, load_config, read_all
 
@@ -117,6 +118,11 @@ class Desk:
             if self.connector.counter_path and self.connector.counter_path.exists():
                 try:
                     self.connector.counter_path.unlink()
+                except OSError:
+                    pass
+            if self.connector.jinchen_status_path and self.connector.jinchen_status_path.exists():
+                try:
+                    self.connector.jinchen_status_path.unlink()
                 except OSError:
                     pass
 
@@ -314,7 +320,17 @@ class Desk:
         self.attempts.append(result)
         return result
 
-    def payload(self, result=None):
+    def counts(self, day=None):
+        """Return daily counts and last successful Jinchen call for Support."""
+        data = counts_view.daily_counts(self.connector, day=day)
+        data["last_jinchen_call"] = counts_view.last_successful_jinchen_call(self.connector)
+        return data
+
+    def message_log(self, work_order=None):
+        """Return persisted message log rows, optionally filtered by exact work_order."""
+        return counts_view.message_log_rows(self.connector, work_order=work_order)
+
+    def payload(self, result=None, work_order=None):
         connector = self.connector
         kg = connector.kg()
         pieces = connector.pieces()
@@ -392,6 +408,10 @@ class Desk:
             "inbox_files": [item.name for item in list_inbox()],
             "exceptions": exception_view.exception_list(connector),
             "health": exception_view.safe_health(connector),
+            "counts": self.counts(),
+            "last_jinchen_call": counts_view.last_successful_jinchen_call(connector),
+            "message_log": self.message_log(work_order=work_order),
+            "message_log_filter": work_order.strip() if isinstance(work_order, str) else "",
         }
 
 
@@ -692,16 +712,21 @@ PAGE = """<!DOCTYPE html>
     <section id="view-trace" class="hidden"></section>
     <section id="logtools" class="panel hidden">
       <h2>Find in the log</h2>
-      <input id="log-filter" placeholder="E-DUP, H-441, STE-0001">
+      <p>
+        <label>Work order <input id="log-wo-filter" placeholder="WO-2401" style="width:140px"></label>
+        <button class="ghost" type="button" id="log-wo-clear">Clear</button>
+        <label style="margin-left:8px">Text <input id="log-filter" placeholder="E-DUP, H-441, STE-0001"></label>
+      </p>
     </section>
+    <section id="view-counts" class="hidden"></section>
     <section id="view-log" class="hidden"></section>
     <section id="view-exceptions" class="hidden"></section>
     <section id="view-inbox" class="hidden"></section>
   </main>
 </div>
 <script>
-const screens = ["today","order","material","operations","quality","trace","log","exceptions","inbox"];
-const titles = {today:"Today", order:"Work order", material:"Material", operations:"Operations", quality:"Quality", trace:"Trace", log:"Message log", exceptions:"Exceptions", inbox:"Inbox"};
+const screens = ["today","order","material","operations","quality","trace","counts","log","exceptions","inbox"];
+const titles = {today:"Today", order:"Work order", material:"Material", operations:"Operations", quality:"Quality", trace:"Trace", counts:"Counts", log:"Message log", exceptions:"Exceptions", inbox:"Inbox"};
 const bins = [["raw","Raw store","kg"],["wip","Forging WIP","kg"],["hold","QC hold","pcs"],["finished","Finished","pcs"],["rejection","Rejection","pcs"],["rework","Rework","pcs"],["scrap","Scrap","pcs"]];
 let state = null;
 let view = "today";
@@ -822,19 +847,32 @@ function paint() {
   if (find) find.onsubmit = lookup;
   if (lastLookup) document.getElementById("answer").innerHTML = answerHtml(lastLookup);
 
+  const counts = state.counts || {date: "", Posted: 0, "Business Rejected": 0, Dead: 0};
+  const lastCall = state.last_jinchen_call || "None yet";
+  document.getElementById("view-counts").innerHTML =
+    '<section class="panel"><h2>Daily counts (' + esc(counts.date || "today") + ')</h2>' +
+    '<table><tr><th>Status</th><th>Count</th></tr>' +
+    '<tr><td>Posted</td><td>' + esc(counts.Posted) + '</td></tr>' +
+    '<tr><td>Business Rejected</td><td>' + esc(counts["Business Rejected"]) + '</td></tr>' +
+    '<tr><td>Dead</td><td>' + esc(counts.Dead) + '</td></tr></table>' +
+    '<p style="margin-top:12px"><strong>Last successful call to Jinchen:</strong> ' + esc(lastCall) + '</p>' +
+    '<p class="muted">Counts are derived from persisted message log rows (one per message identity).</p></section>';
+
+  const woFilter = (document.getElementById("log-wo-filter").value || "").trim();
   const query = (document.getElementById("log-filter").value || "").toLowerCase();
-  const shown = state.attempts.filter(function (row) {
-    const blob = (row.id + " " + row.code + " " + row.status + " " + row.document + " " + row.message).toLowerCase();
+  const logRows = (state.message_log || []).filter(function (row) {
+    if (woFilter && row.work_order !== woFilter) return false;
+    const blob = (row.message_id + " " + row.work_order + " " + row.operation + " " + row.status + " " + row.code + " " + row.document + " " + row.detail).toLowerCase();
     return !query || blob.indexOf(query) >= 0;
   });
-  document.getElementById("view-log").innerHTML = '<section class="panel"><h2>Messages this desk has handled</h2>' +
-    (shown.length ? '<table><tr><th>Message</th><th>Result</th><th>Document</th><th>What happened</th></tr>' +
-      shown.map(function (row) {
-        return "<tr><td>" + row.id + "</td><td>" + (row.code || row.status) + "</td><td>" + (row.document || "-") + "</td><td>" + row.message + "</td></tr>";
-      }).join("") + "</table>" : '<p class="muted">Nothing in this filter.</p>') +
+  document.getElementById("view-log").innerHTML = '<section class="panel"><h2>Message log</h2>' +
+    (logRows.length ? '<table><tr><th>Message ID</th><th>Work Order</th><th>Operation</th><th>Status</th><th>Code</th><th>Created</th><th>Updated</th><th>Response / Document</th></tr>' +
+      logRows.map(function (row) {
+        return "<tr><td>" + esc(row.message_id) + "</td><td>" + esc(row.work_order || "-") + "</td><td>" + esc(row.operation || "-") + "</td><td>" + esc(row.status) + "</td><td>" + esc(row.code || "-") + "</td><td>" + esc(row.created_at || "-") + "</td><td>" + esc(row.updated_at || "-") + "</td><td>" + esc(row.detail || "-") + "</td></tr>";
+      }).join("") + "</table>" : '<p class="muted">No matching messages.</p>') +
     (state.entries.length ? '<h2 style="margin-top:16px">Stock documents</h2><table><tr><th>Document</th><th>Message</th><th>From</th><th>To</th><th>Qty</th></tr>' +
       state.entries.map(function (entry) {
-        return "<tr><td>" + entry.name + "</td><td>" + entry.ref + "</td><td>" + (entry.source || "-") + "</td><td>" + (entry.target || "-") + "</td><td>" + entry.qty + " " + entry.uom + "</td></tr>";
+        return "<tr><td>" + esc(entry.name) + "</td><td>" + esc(entry.ref) + "</td><td>" + esc(entry.source || "-") + "</td><td>" + esc(entry.target || "-") + "</td><td>" + esc(entry.qty) + " " + esc(entry.uom) + "</td></tr>";
       }).join("") + "</table>" : "") +
     "</section>";
 
@@ -1060,6 +1098,11 @@ document.getElementById("reset").onclick = async function () {
 };
 document.getElementById("m-kind").onchange = syncComposer;
 document.getElementById("log-filter").oninput = function () { if (state) paint(); };
+document.getElementById("log-wo-filter").oninput = function () { if (state) paint(); };
+document.getElementById("log-wo-clear").onclick = function () {
+  document.getElementById("log-wo-filter").value = "";
+  if (state) paint();
+};
 document.getElementById("own").onsubmit = async function (event) {
   event.preventDefault();
   const kind = document.getElementById("m-kind").value;
@@ -1133,14 +1176,23 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        parsed = urlparse(self.path)
+        path = parsed.path
+        params = parse_qs(parsed.query)
+        wo = params.get("work_order", [""])[0]
         if path in ("/", "/index.html"):
             self.send_html(PAGE)
             return
         if path == "/api/state":
             with LOCK:
-                payload = DESK.payload()
+                payload = DESK.payload(work_order=wo or None)
             self.send_json(payload)
+            return
+        if path == "/api/log":
+            with LOCK:
+                rows = DESK.message_log(work_order=wo or None)
+                counts = DESK.counts()
+            self.send_json({"rows": rows, "counts": counts, "work_order": wo})
             return
         if path == "/api/lookup":
             query = self.path.split("?", 1)[1] if "?" in self.path else ""

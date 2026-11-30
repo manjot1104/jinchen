@@ -55,6 +55,12 @@ On the Work order screen:
 - **Hold WO-2401** (H-1): every stock message and confirmation returns E-CLOSED until **Resume WO-2401** (RS-1).
 - **Cancel WO-2401** (X-1) is refused with E-QTY while steel is out. Return the 120 kg (or what is left) first. After cancel, nothing reopens the order, and Release is refused with E-CLOSED. **Reset job** is the only way back on the stand-in.
 
+## Daily counts and message log
+
+- The **Counts** screen shows the current day's deduplicated totals from the persisted message log (`inbox/log.jsonl`) for `Posted`, `Business Rejected`, and `Dead` (counted once per message identity using its latest status on that day, in local time).
+- **Last successful call to Jinchen** records the timezone-aware timestamp of the latest successful outbound call to Jinchen (`Sent`/`Posted` on outbound operations or `record_jinchen_call(True)`), persisted in `inbox/jinchen_status.json`. Failed calls, timeouts, exceptions, and local-only stock posts do not update it; when none has occurred, it displays `None yet`.
+- The **Message log** screen displays persisted log rows (`Message ID`, `Work Order`, `Operation`, `Status`, `Code`, `Created`, `Updated`, `Response / Document`). Use the **Work order** filter (for example `WO-2401`) for an exact work-order match without modifying or deleting log rows, and click **Clear** to restore the full list.
+
 ## Clean up after a run
 
 `inbox/in/`, `inbox/done/` and `inbox/results/` are local. Do not commit them. To start the inbox fresh, empty those three folders by hand; Copy samples only copies when `inbox/in/` holds no JSON file.

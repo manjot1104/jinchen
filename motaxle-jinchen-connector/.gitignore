@@ -7,6 +7,7 @@ inbox/results/*
 inbox/log.jsonl
 inbox/.ste_counter
 inbox/ledger.jsonl
+inbox/jinchen_status.json
 inbox/archive/
 log.jsonl
 .ste_counter
