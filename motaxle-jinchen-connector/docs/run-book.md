@@ -80,10 +80,12 @@ order events. Notification settings are optional and use these defaults:
   notifications.
 - **E-AMEND:** Notify Planner once for each eligible failure row.
 - **Repeated E-STOCK:** Notify Stores when the configured number of distinct
-  E-STOCK business operations (`event_id` if provided, or distinct non-replay
-  attempts at different log positions; retries/replays and polling of the same
-  attempt do not inflate the count) occurs for the same work order on the same
-  date.
+  unsuppressed `E-STOCK` attempts (`event_id` if provided, or each non-replay
+  `E-STOCK` attempt at a distinct log position with `replay_of < 0`) occurs for
+  the same work order on the same date. Only Desk `Replay` rows
+  (`replay_of >= 0`) and repeated evaluation/polling of the same log row do not
+  count. Resending the same message creates a new non-replay log row and does
+  count unless suppressed by a matching later `Posted` row.
 - **Posted suppression:** Rows with status `Posted` do not generate
   notifications, and a matching later `Posted` row (later in log order)
   suppresses old-failure, E-AMEND, and E-STOCK notifications for that earlier

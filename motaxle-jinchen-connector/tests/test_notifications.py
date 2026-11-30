@@ -560,6 +560,77 @@ class NotificationRulesTests(unittest.TestCase):
             self.assertEqual(desk.payload()["notifications_count"], 0)
             self.assertEqual(desk.payload()["notifications"], [])
 
+    def test_background_evaluator_fires_old_failure_without_desk_clicks_and_stops_cleanly(self):
+        from datetime import datetime, timedelta
+        import threading
+        import time
+        import server
+
+        with tempfile.TemporaryDirectory() as temp:
+            old_ts = (datetime.now() - timedelta(days=5)).replace(hour=9, minute=0, second=0, microsecond=0).isoformat()
+            log_path = Path(temp) / "log.jsonl"
+            log_path.write_text("", encoding="utf-8")
+            desk = server.Desk(log_path=str(log_path))
+            desk.connector.log.append(
+                self._row(ref="J-BG-1", status="Business Rejected", code="E-ITEM", timestamp=old_ts)
+            )
+            # Clear notices before starting background evaluator
+            self.assertEqual(desk.notifications.notices, [])
+            lock = threading.Lock()
+            stop_event, thread = server.start_notification_evaluator(desk=desk, lock=lock, interval_seconds=0.02)
+            try:
+                deadline = time.monotonic() + 2.0
+                while len(desk.notifications.notices) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(len(desk.notifications.notices), 2)
+                self.assertEqual(
+                    {n["recipient"] for n in desk.notifications.notices},
+                    {"Support", "Stores Manager"},
+                )
+            finally:
+                stop_event.set()
+                thread.join(timeout=2.0)
+            self.assertFalse(thread.is_alive())
+
+    def test_estock_count_is_identical_for_incremental_and_single_batch_evaluation(self):
+        row_a1 = self._row(ref="A1", code="E-STOCK", timestamp="2026-11-26T10:00:00", replay_of=-1)
+        row_a2 = self._row(ref="A2", code="E-STOCK", timestamp="2026-11-26T10:01:00", replay_of=-1)
+        row_a1_posted = self._row(ref="A1", status="Posted", code="", timestamp="2026-11-26T10:05:00", replay_of=-1)
+        row_b1 = self._row(ref="B1", code="E-STOCK", timestamp="2026-11-26T10:10:00", replay_of=-1)
+
+        # Incremental evaluation: evaluate after [A1, A2], then after [A1, A2, A1_posted, B1]
+        inc_store = NotificationStore(config={"estock_threshold": 3})
+        self.assertEqual(inc_store.evaluate([row_a1, row_a2], now="2026-11-26T10:02:00"), [])
+        inc_res = inc_store.evaluate([row_a1, row_a2, row_a1_posted, row_b1], now="2026-11-26T10:11:00")
+
+        # Single-batch evaluation of all 4 rows
+        batch_store = NotificationStore(config={"estock_threshold": 3})
+        batch_res = batch_store.evaluate([row_a1, row_a2, row_a1_posted, row_b1], now="2026-11-26T10:11:00")
+
+        self.assertEqual(inc_res, [])
+        self.assertEqual(batch_res, [])
+        self.assertEqual(inc_store.estock_events, batch_store.estock_events)
+
+    def test_extreme_boundary_timestamps_do_not_crash_desk_startup(self):
+        import server
+
+        for extreme_ts in ("0001-01-01T00:00:00+14:00", "9999-12-31T23:59:59-14:00"):
+            with tempfile.TemporaryDirectory() as temp:
+                log_path = Path(temp) / "log.jsonl"
+                row = {
+                    "ref": "J-EXT",
+                    "work_order": "WO-2401",
+                    "kind": "issue",
+                    "status": "Dead",
+                    "code": "E-TIMEOUT",
+                    "document": "",
+                    "repeat_key": "J-EXT|WO-2401|issue",
+                    "timestamp": extreme_ts,
+                }
+                log_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+                desk = server.Desk(log_path=str(log_path))
+                self.assertEqual(len(desk.connector.log), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

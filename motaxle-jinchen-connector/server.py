@@ -1313,6 +1313,22 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("%s\n" % (fmt % args))
 
 
+def start_notification_evaluator(desk=None, lock=None, interval_seconds=60.0):
+    """Run periodic background notification evaluation so old failures fire without Desk clicks."""
+    target_desk = DESK if desk is None else desk
+    target_lock = LOCK if lock is None else lock
+    stop_event = threading.Event()
+
+    def _loop():
+        while not stop_event.wait(interval_seconds):
+            with target_lock:
+                target_desk._evaluate_notifications()
+
+    thread = threading.Thread(target=_loop, name="notification-evaluator", daemon=True)
+    thread.start()
+    return stop_event, thread
+
+
 def main():
     global DESK
     try:
@@ -1328,6 +1344,9 @@ def main():
         notifications_config=config.get("notifications"),
     )
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    stop_eval, eval_thread = start_notification_evaluator(
+        DESK, LOCK, interval_seconds=DESK._eval_interval_seconds
+    )
     print("Open http://%s:%d" % (HOST, PORT), flush=True)
     print("Ctrl+C stops it.", flush=True)
     try:
@@ -1335,6 +1354,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        stop_eval.set()
+        eval_thread.join(timeout=2.0)
         server.server_close()
     print("The desk stopped.", flush=True)
     return 0

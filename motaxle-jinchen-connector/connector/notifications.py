@@ -125,10 +125,10 @@ def parse_timestamp(value):
 
 
 def _safe_parse_timestamp(value):
-    """Parse a timestamp tolerantly; return None for malformed or missing values."""
+    """Parse a timestamp tolerantly; return None for malformed, missing, or out-of-range values."""
     try:
         return parse_timestamp(value)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -398,12 +398,21 @@ class NotificationStore:
                 ts_iso = row_dt.isoformat()
 
                 row_key = _row_identity(row, ts_iso=ts_iso)
-                if last_posted_idx.get(row_key, -1) > idx:
-                    continue
-
                 ref = _mask_text(_row_field(row, "ref", "") or _row_field(row, "id", ""))
                 wo = _mask_text(_row_field(row, "work_order", ""))
                 code = str(_row_field(row, "code", "")).strip()
+
+                if last_posted_idx.get(row_key, -1) > idx:
+                    if code == "E-STOCK" and wo:
+                        day = row_dt.date().isoformat()
+                        event_id = _estock_event_key(row, row_key, ts_iso, idx)
+                        bucket = self.estock_events.get((wo, day))
+                        if bucket and event_id in bucket:
+                            bucket.remove(event_id)
+                            if not bucket:
+                                self.estock_events.pop((wo, day), None)
+                            state_dirty = True
+                    continue
 
                 # AC-2: E-AMEND notifies Planner once per row.
                 if code == "E-AMEND":
