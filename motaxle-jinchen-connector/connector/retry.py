@@ -1,12 +1,34 @@
 """Retry policy, classification, and config validation for transient technical failures."""
 
 import http.client
-import math
 import socket
 import ssl
 import urllib.error
+import math
 
 from connector.errors import ConfigError
+
+try:
+    from connector.error_catalogue import ERROR_CATALOGUE as _SHARED_CATALOGUE
+except ImportError:
+    _SHARED_CATALOGUE = {
+        "E-DUP": {"code": "E-DUP", "retry": False, "status": "Posted"},
+        "E-ITEM": {"code": "E-ITEM", "retry": False, "status": "Business Rejected"},
+        "E-UOM": {"code": "E-UOM", "retry": False, "status": "Business Rejected"},
+        "E-WH": {"code": "E-WH", "retry": False, "status": "Business Rejected"},
+        "E-BATCH": {"code": "E-BATCH", "retry": False, "status": "Business Rejected"},
+        "E-STOCK": {"code": "E-STOCK", "retry": False, "status": "Business Rejected"},
+        "E-QTY": {"code": "E-QTY", "retry": False, "status": "Business Rejected"},
+        "E-OP": {"code": "E-OP", "retry": False, "status": "Business Rejected"},
+        "E-REASON": {"code": "E-REASON", "retry": False, "status": "Business Rejected"},
+        "E-QC": {"code": "E-QC", "retry": False, "status": "Business Rejected"},
+        "E-BOM": {"code": "E-BOM", "retry": False, "status": "Business Rejected"},
+        "E-CLOSED": {"code": "E-CLOSED", "retry": False, "status": "Business Rejected"},
+        "E-SERIAL": {"code": "E-SERIAL", "retry": False, "status": "Business Rejected"},
+        "E-AMEND": {"code": "E-AMEND", "retry": False, "status": "Business Rejected"},
+        "E-AUTH": {"code": "E-AUTH", "retry": False, "status": "Technical Failed"},
+        "E-TIMEOUT": {"code": "E-TIMEOUT", "retry": True, "status": "Technical Failed"},
+    }
 
 DEFAULT_RETRY = {
     "max_retries": 5,
@@ -20,49 +42,37 @@ MAX_BACKOFF_MULTIPLIER = 10.0
 TIMEOUT_CODE = "E-TIMEOUT"
 AUTH_CODE = "E-AUTH"
 
+# Only genuine network/connection errors are transient (never plain OSError such
+# as FileNotFoundError or PermissionError).
 TRANSIENT_EXCEPTIONS = (
     ConnectionError,
     TimeoutError,
     socket.timeout,
+    socket.gaierror,
     http.client.RemoteDisconnected,
     ssl.SSLError,
-    urllib.error.URLError,
-    OSError,
 )
 
-# Codes defined in docs/message-contract.md that represent business rejections.
-BUSINESS_CODES = frozenset({
-    "E-DUP",
-    "E-ITEM",
-    "E-UOM",
-    "E-WH",
-    "E-BATCH",
-    "E-STOCK",
-    "E-QTY",
-    "E-OP",
-    "E-REASON",
-    "E-QC",
-    "E-CLOSED",
-})
+
+def get_catalogue():
+    """Return the active error catalogue (shared connector.error_catalogue when present)."""
+    try:
+        from connector.error_catalogue import ERROR_CATALOGUE
+        return ERROR_CATALOGUE
+    except ImportError:
+        return _SHARED_CATALOGUE
 
 
 def is_transient_exception(exc):
-    """Return True for transient network/timeout exceptions, unwrapping URLError.reason."""
+    """Return True only for genuine network/timeout errors, unwrapping URLError.reason."""
     if exc is None:
         return False
     if isinstance(exc, urllib.error.URLError):
         reason = getattr(exc, "reason", None)
         if isinstance(reason, BaseException):
             return is_transient_exception(reason)
-        return True
+        return False
     return isinstance(exc, TRANSIENT_EXCEPTIONS)
-
-
-def classify_exception(exc):
-    """Classify a raised transport/handler exception as (kind_cls, code, message)."""
-    if is_transient_exception(exc):
-        return "retryable", TIMEOUT_CODE, "Transient connection failure."
-    return "technical", TIMEOUT_CODE, "Transport error."
 
 
 def validate_retry_config(block):
@@ -121,15 +131,22 @@ def validate_retry_config(block):
 
 
 def classify_failure(status="", code="", exc=None):
-    """Classify a failure as 'retryable', 'auth', 'business', or 'technical'."""
+    """Classify a failure using the shared error catalogue, with explicit Business Rejected precedence."""
     if status == "Business Rejected":
         return "business"
-    if code == AUTH_CODE:
-        return "auth"
-    if code == TIMEOUT_CODE or is_transient_exception(exc):
+    if exc is not None and is_transient_exception(exc):
         return "retryable"
-    if code in BUSINESS_CODES:
-        return "business"
+    entry = get_catalogue().get(code)
+    if entry is not None:
+        if entry.get("retry"):
+            return "retryable"
+        if entry.get("status") == "Posted":
+            return "posted"
+        if entry.get("status") == "Business Rejected":
+            return "business"
+        if code == AUTH_CODE:
+            return "auth"
+        return "technical"
     return "technical"
 
 

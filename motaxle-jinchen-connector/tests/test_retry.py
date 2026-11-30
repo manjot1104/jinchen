@@ -119,9 +119,11 @@ class RetryIntegrationTests(unittest.TestCase):
         self.assertEqual(len(exception_view.exception_list(connector)), 1)
 
     def test_05_business_rejection_codes_never_retried(self):
-        business_codes = (
-            "E-DUP", "E-ITEM", "E-UOM", "E-WH", "E-BATCH", "E-STOCK",
-            "E-QTY", "E-OP", "E-REASON", "E-QC", "E-CLOSED", "E-AMEND",
+        from connector.retry import get_catalogue
+
+        business_codes = tuple(
+            code for code, entry in get_catalogue().items()
+            if entry.get("status") == "Business Rejected"
         )
         for code in business_codes:
             connector, sleeps, _ = self._make_connector()
@@ -171,10 +173,10 @@ class RetryIntegrationTests(unittest.TestCase):
         def bad(_m):
             raise ValueError("unexpected parse error")
 
-        result2 = connector2.process(_issue_msg(ref="J-VAL"), transport=bad)
+        with self.assertRaises(ValueError):
+            connector2.process(_issue_msg(ref="J-VAL"), transport=bad)
         self.assertEqual(sleeps2, [])
-        self.assertEqual(result2.status, "Technical Failed")
-        self.assertEqual(connector2.log[-1].status, "Technical Failed")
+        self.assertEqual(connector2.log, [])
 
     def test_08_lost_response_after_remote_post_is_caught_by_repeat_rule(self):
         connector, sleeps, _ = self._make_connector()
@@ -329,27 +331,39 @@ class RetryIntegrationTests(unittest.TestCase):
         delay = next_retry_delay({"initial_delay_seconds": 1.0, "backoff_multiplier": 1e200}, 10)
         self.assertEqual(delay, 300.0)
 
-    def test_15_urlerror_oserror_and_non_transient_exception_classification(self):
+    def test_15_network_errors_retry_while_local_oserror_and_keyerror_propagate(self):
         import socket
         import urllib.error
 
-        # URLError(socket.timeout) and OSError are retried with E-TIMEOUT
-        for exc in (urllib.error.URLError(socket.timeout("timed out")), OSError("Network unreachable")):
+        # Genuine network errors retry with E-TIMEOUT
+        for exc in (
+            socket.timeout("timed out"),
+            ConnectionError("reset"),
+            socket.gaierror("dns failed"),
+            urllib.error.URLError(socket.timeout("timed out")),
+        ):
             c, sleeps, _ = self._make_connector(retry_config={"max_retries": 1})
             res = c.process(_issue_msg(ref=f"J-{type(exc).__name__}"), transport=lambda _m, e=exc: (_ for _ in ()).throw(e))
             self.assertEqual((res.status, res.code), ("Dead", "E-TIMEOUT"))
             self.assertEqual(len(sleeps), 1)
 
-        # Non-transient exception is not retried and still gets a non-blank catalogue code
-        c2, sleeps2, _ = self._make_connector(retry_config={"max_retries": 2})
-        res2 = c2.process(_issue_msg(ref="J-VALERR"), transport=lambda _m: (_ for _ in ()).throw(ValueError("bad")))
-        self.assertEqual(res2.status, "Technical Failed")
-        self.assertTrue(res2.code)
-        self.assertEqual(sleeps2, [])
+        # Local OSError and programming errors are NOT retried and propagate without E-TIMEOUT/Dead rows
+        for non_net in (
+            FileNotFoundError("missing file"),
+            PermissionError("denied"),
+            KeyError("qty"),
+            urllib.error.URLError(FileNotFoundError("local")),
+        ):
+            c2, sleeps2, _ = self._make_connector(retry_config={"max_retries": 2})
+            with self.assertRaises(type(non_net)):
+                c2.process(_issue_msg(ref="J-NONNET"), transport=lambda _m, e=non_net: (_ for _ in ()).throw(e))
+            self.assertEqual(sleeps2, [])
+            self.assertEqual(c2.log, [])
+
+        self.assertNotEqual(classify_failure(exc=KeyError("qty")), "retryable")
+        self.assertNotEqual(classify_failure(exc=FileNotFoundError("x")), "retryable")
 
     def test_16_business_rejected_status_takes_precedence_over_timeout_code(self):
-        from connector.retry import classify_failure
-
         self.assertEqual(classify_failure(status="Business Rejected", code="E-TIMEOUT"), "business")
         c, sleeps, _ = self._make_connector(retry_config={"max_retries": 2})
         res = c.process(
@@ -358,6 +372,53 @@ class RetryIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(res.status, "Business Rejected")
         self.assertEqual(sleeps, [])
+
+    def test_17_dead_resend_does_not_add_dead_rows_or_increment_attempts(self):
+        c, _, _ = self._make_connector(retry_config={"max_retries": 2})
+        c.fault_mode = "timeout_before_post"
+        res = c.process(_issue_msg(ref="J-D"))
+        self.assertEqual(res.status, "Dead")
+        self.assertEqual(exception_view.health(c)["dead"], 1)
+        initial_attempts = exception_view.exception_list(c)[0]["attempts"]
+        self.assertEqual(initial_attempts, 3)
+
+        for _ in range(3):
+            refused = c.process(_issue_msg(ref="J-D"))
+            self.assertEqual(refused.status, "Dead")
+            self.assertIn("Support replay", refused.message)
+
+        self.assertEqual(exception_view.health(c)["dead"], 1)
+        self.assertEqual(exception_view.exception_list(c)[0]["attempts"], 3)
+        self.assertEqual(len(c.ledger.entries), 0)
+
+    def test_18_transport_posted_response_always_writes_log_row(self):
+        c, _, _ = self._make_connector()
+
+        def transport_posts(msg):
+            entry = c.ledger.submit(
+                "issue", msg["id"], msg["work_order"], "ST-20", 120, "Kg", "H-441",
+                "Raw Material Store", "Forging WIP",
+            )
+            return Result("Posted", "", entry.name, "Posted.")
+
+        res = c.process(_issue_msg(ref="J-POSTED-LOG"), transport=transport_posts)
+        self.assertEqual(res.status, "Posted")
+        self.assertEqual(len(c.ledger.entries), 1)
+        self.assertEqual(len(c.log), 1)
+        self.assertEqual(c.log[0].status, "Posted")
+
+        # Reprocessing the same message does not create another ledger entry or Posted row
+        dup = c.process(_issue_msg(ref="J-POSTED-LOG"), transport=transport_posts)
+        self.assertEqual((dup.status, dup.code), ("Posted", "E-DUP"))
+        self.assertEqual(len(c.ledger.entries), 1)
+
+    def test_19_catalogue_classification_matches_shared_catalogue(self):
+        self.assertEqual(classify_failure(status="Technical Failed", code="E-BOM"), "business")
+        self.assertEqual(classify_failure(status="Technical Failed", code="E-SERIAL"), "business")
+        self.assertEqual(classify_failure(status="Technical Failed", code="E-AMEND"), "business")
+        self.assertEqual(classify_failure(status="", code="E-DUP"), "posted")
+        self.assertEqual(classify_failure(status="Technical Failed", code="E-TIMEOUT"), "retryable")
+        self.assertEqual(classify_failure(status="Business Rejected", code="E-TIMEOUT"), "business")
 
 
 if __name__ == "__main__":

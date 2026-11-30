@@ -9,6 +9,7 @@ from pathlib import Path
 
 from connector.retry import validate_retry_config
 from connector.poc import DEFAULT_WEIGHT, ConfigError, require_test_mode
+from connector.notifications import validate_notifications_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +46,7 @@ def load_config(path=None):
         "live_password": live_password,
         "weight": _weight(data.get("weight")),
         "retry": validate_retry_config(data.get("retry")),
+        "notifications": validate_notifications_config(data.get("notifications")),
     }
 
 

@@ -18,8 +18,8 @@ from connector.errors import ConfigError
 from connector.retry import (
     AUTH_CODE,
     TIMEOUT_CODE,
-    classify_exception,
     classify_failure,
+    is_transient_exception,
     next_retry_delay,
     validate_retry_config,
 )
@@ -840,16 +840,12 @@ class Connector:
             for old in reversed(self.log):
                 if old.repeat_key == key:
                     if old.status == "Dead":
-                        return self._done(
+                        # Return the refusal without appending another Dead row.
+                        return Result(
                             "Dead",
                             old.code,
                             "",
                             "Dead row requires Support replay.",
-                            ref,
-                            work_order,
-                            kind,
-                            drop_log=drop_log,
-                            attempt_id=attempt_id,
                         )
                     break
 
@@ -885,14 +881,15 @@ class Connector:
                 else:
                     return handler(message, drop_log)
             except Exception as exc:
-                kind_cls, code, msg_text = classify_exception(exc)
-                if kind_cls == "retryable" and attempt_index < max_retries:
+                if not is_transient_exception(exc):
+                    raise
+                if attempt_index < max_retries:
                     self._log(
                         ref,
                         work_order,
                         kind,
                         "Technical Failed",
-                        code,
+                        TIMEOUT_CODE,
                         "",
                         drop_log=drop_log,
                         attempt_id=attempt_id,
@@ -911,12 +908,11 @@ class Connector:
                         drop_log=drop_log,
                         attempt_id=attempt_id,
                     )
-                final_status = "Dead" if kind_cls == "retryable" else "Technical Failed"
                 return self._done(
-                    final_status,
-                    code,
+                    "Dead",
+                    TIMEOUT_CODE,
                     "",
-                    msg_text,
+                    "Transient connection failure.",
                     ref,
                     work_order,
                     kind,
@@ -948,9 +944,7 @@ class Connector:
                 )
 
             if res_status == "Posted":
-                if transport is not None and not self.ledger.find(ref, work_order, kind):
-                    # When a custom transport stands in for remote ERPNext, keep existing test
-                    # semantics while ensuring repeat_key/document are logged cleanly.
+                if transport is not None:
                     return self._done(
                         "Posted",
                         res_code,

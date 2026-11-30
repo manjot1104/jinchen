@@ -50,5 +50,5 @@ When the check fails, every field says `failed`, never blank, with the reason be
 ## Not in the POC
 
 - Roles are picked on the desk. There is no sign-in, so the role is not proven; the full build takes it from the ERPNext user.
-- `Technical Failed` and `Dead` rows are written to the main log when `Connector.process()` handles transient or non-retryable technical failures (US-027) and are listed in the Exceptions and Health views (`Dead` count).
+- `Technical Failed` (intermediate) and `Dead` (exhausted) rows are written to the main log when `Connector.process()` retries genuine network/timeout errors (`ConnectionError`, `TimeoutError`, `socket.timeout`, `socket.gaierror`, `http.client.RemoteDisconnected`, `ssl.SSLError`, or `URLError` with a network reason) or `E-TIMEOUT` (US-027), and are listed in the Exceptions and Health views (`Dead` count). Non-replay resends of a `Dead` row do not add extra `Dead` rows; Support can replay eligible `Dead` rows. Local `OSError`s (`FileNotFoundError`, `PermissionError`) and programming errors are not retried, and `fault_mode` is test-only.
 - Times are the desk computer's local time.

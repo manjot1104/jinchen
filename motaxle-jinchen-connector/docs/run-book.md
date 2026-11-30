@@ -48,7 +48,7 @@ Replay on the desk: **Send J-100 again**, **Send R-1 again** and **Send C-1 agai
 
 A replayed confirmation gives E-DUP (*Already confirmed. Not stored again.*) and is not stored a second time. It moves no stock.
 
-- **Retry and Dead status (US-027):** Transient `E-TIMEOUT` and network/timeout exceptions are retried up to `max_retries` (default 5) with exponential backoff (`initial_delay_seconds` 1.0, `backoff_multiplier` 2.0, capped at 300 seconds per pause). Each failed intermediate attempt appends a `Technical Failed` (`E-TIMEOUT`) row, and exhausting all retries appends a `Dead` row that appears in **Exceptions** and the **Health** `Dead` count. `Dead` rows are only re-run via Support **Replay**; `E-AUTH` and `Business Rejected` rows are never auto-retried and can be resent once credentials or data are fixed.
+- **Retry and Dead status (US-027):** Only genuine network/connection errors (`ConnectionError`, `TimeoutError`, `socket.timeout`, `socket.gaierror`, `http.client.RemoteDisconnected`, `ssl.SSLError`, and `urllib.error.URLError` whose `.reason` is one of those network errors) and `E-TIMEOUT` are retried up to `max_retries` (default 5) with exponential backoff (`initial_delay_seconds` 1.0, `backoff_multiplier` 2.0, capped at 300 seconds per pause). Local `OSError`s (`FileNotFoundError`, `PermissionError`) and programming errors (`KeyError`, etc.) are not retried and propagate normally. Each failed intermediate attempt appends a `Technical Failed` (`E-TIMEOUT`) row, and exhausting all retries appends a `Dead` row that appears in **Exceptions** and the **Health** `Dead` count. Non-replay resends of a `Dead` row are refused without adding extra `Dead` rows; `Dead` rows are re-run via Support **Replay**. `E-AUTH` and `Business Rejected` rows are never auto-retried and can be resent once credentials or data are fixed. Fault injection (`fault_mode`) is test-only; the Desk uses the configured retry policy directly.
 
 ## Hold and cancel
 
@@ -60,3 +60,55 @@ On the Work order screen:
 ## Clean up after a run
 
 `inbox/in/`, `inbox/done/` and `inbox/results/` are local. Do not commit them. To start the inbox fresh, empty those three folders by hand; Copy samples only copies when `inbox/in/` holds no JSON file.
+
+## Notification rules
+
+The connector can generate notifications for unresolved failures and specific
+order events. Notification settings are optional and use these defaults:
+
+| Setting | Default |
+|---|---:|
+| Old failure threshold | 4 working hours |
+| Working hours | 09:00–17:00 |
+| Working days | Monday–Friday |
+| E-STOCK threshold | 3 events |
+
+### Notification triggers
+
+- **Old unresolved failure:** Notify Support and Stores Manager after the
+  configured number of working hours for failure statuses only
+  (`Business Rejected`, `Technical Failed`, `Dead`). `Posted` and `Sent` are
+  successful statuses, and `Queued` / `Replayed` do not generate failure
+  notifications.
+- **E-AMEND:** Notify Planner once for each eligible failure row.
+- **Repeated E-STOCK:** Notify Stores when the configured number of distinct
+  unsuppressed `E-STOCK` attempts (`event_id` if provided, or each non-replay
+  `E-STOCK` attempt at a distinct log position with `replay_of < 0`) occurs for
+  the same work order on the same date. Only Desk `Replay` rows
+  (`replay_of >= 0`) and repeated evaluation/polling of the same log row do not
+  count. Resending the same message creates a new non-replay log row and does
+  count unless suppressed by a matching later `Posted` row.
+- **Posted suppression:** Rows with status `Posted` do not generate
+  notifications, and a matching later `Posted` row (later in log order)
+  suppresses old-failure, E-AMEND, and E-STOCK notifications for that earlier
+  failure. An earlier `Posted` row does not suppress a later genuine failure.
+
+### Delivery and safety
+
+- Notifications contain safe metadata only, with secret-like tokens in
+  identifiers masked. Raw payload text and secrets are never included.
+- Notification keys include record kind/operation (falling back to `attempt_id`
+  when ID is empty) to prevent duplicate or colliding alerts.
+- Sent notification state (`inbox/notifications_state.json`) and append-only
+  JSONL mailbox (`inbox/notifications.jsonl`) persist across restarts under the
+  gitignored `inbox/` directory, and are surfaced on the Desk Exceptions view.
+- A notification is marked as sent only after mailbox delivery succeeds, and
+  mailbox entries are also restored into `sent_keys` on restart.
+
+### Configuration
+
+The optional `notifications` configuration block supports:
+`old_failure_working_hours`, `work_start_hour`, `work_end_hour`,
+`working_weekdays`, and `estock_threshold`.
+
+Invalid notification settings are rejected during configuration validation.
