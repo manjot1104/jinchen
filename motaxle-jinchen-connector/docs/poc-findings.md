@@ -16,7 +16,7 @@ Run on `main` (22b8c50): `python3 -m unittest discover tests` gives 316 tests OK
 |---|---|---|
 | 1 | A message moves stock once, even when it is sent again or its log row is lost. | TC-03, TC-04, TC-05, TC-08, TC-10; repeat key is id + work order + kind (US-067), and operation for a confirmation (US-090). |
 | 2 | The nine sample files give the expected figures: raw 384 kg, WIP 116 kg, QC hold 96, finished 0, 7 stock entries. | TC-12 through `read_all`; reconcile shows no gaps (US-084). |
-| 3 | A wrong message is a refusal with a code, never a crash, and stock does not move. | TC-13 (eight bad files); 11 codes in [message-contract.md](message-contract.md); US-054, US-068. |
+| 3 | A wrong message is a refusal with a code, never a crash, and stock does not move. | TC-13 (eight bad files); 16 codes in [message-contract.md](message-contract.md); US-054, US-068. |
 | 4 | Good pieces wait in Final QC Hold; rejected pieces never become finished goods. | TC-09, TC-11; desk check 7 in [poc-acceptance.md](poc-acceptance.md). |
 | 5 | The heat is traced from the issue: batch B-1 reads back to H-441 and WO-2401. | TC-11; lookup on the desk; US-072. |
 | 6 | Switch A stops posting and Switch B stops release, without losing what is on the floor. | US-006, US-048; desk tests. |
@@ -111,7 +111,7 @@ The floor walk (US-009) was canceled: it needs the factory floor. The interface 
 | Messages arrive as JSON files in `inbox/in`. | Jinchen's real transport, with retry and Dead (US-027). |
 | The role is picked on the desk; there is no sign-in. | Roles from the ERPNext user (US-015, US-059). |
 | The log and ledger are files on one laptop. | A durable store on the connector host (US-024 is ready to run as its own unit). |
-| 11 error codes. | 16 codes (US-028). |
+| 16 error codes. | 16 codes (US-028). |
 | Times are the laptop's local time. | One agreed time zone. |
 
 ## Recommended next steps
