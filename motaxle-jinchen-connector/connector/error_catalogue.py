@@ -126,26 +126,32 @@ TRANSIENT_EXCEPTIONS = (
     ConnectionError,
     TimeoutError,
     socket.timeout,
+    socket.gaierror,
     http.client.RemoteDisconnected,
     ssl.SSLError,
-    urllib.error.URLError,
-    OSError,
 )
+
+_UNKNOWN_ERROR_ENTRY = {
+    "code": "",
+    "explanation": "Unknown error code. Support should inspect the original payload.",
+    "retry": False,
+    "status": "Technical Failed",
+    "action": "Support should review the payload and verify the error with the integration team.",
+}
 
 _KEYWORD_RULES = (
     # Specific multi-word / higher-priority phrases first
     (re.compile(r"\b(?:not enough (?:free )?stock|insufficient stock|shortage)\b"), "E-STOCK"),
-    (re.compile(r"\b(?:duplicate|already posted|already confirmed)\b"), "E-DUP"),
     (re.compile(r"\b(?:not on the bom|unknown item|invalid item|unknown message)\b"), "E-ITEM"),
     (re.compile(r"\b(?:unauthorized|unauthorised|not authori[sz]ed|forbidden|authentication|invalid credentials|invalid token)\b"), "E-AUTH"),
     (re.compile(r"\b(?:timeout|timed out|connection reset|temporarily unavailable|service unavailable)\b"), "E-TIMEOUT"),
+    (re.compile(r"\b(?:duplicate serial|serial\b.*\balready posted|serial)\b"), "E-SERIAL"),
+    (re.compile(r"\b(?:duplicate (?:batch|heat)|(?:batch|heat)\b.*\balready posted|batch|heat)\b"), "E-BATCH"),
     (re.compile(r"\b(?:bom missing|bom draft|bom cancelled|bom canceled|bill of material|bom)\b"), "E-BOM"),
-    (re.compile(r"\bserial\b"), "E-SERIAL"),
     (re.compile(r"\bamend(?:ment)?\b"), "E-AMEND"),
     (re.compile(r"\b(?:on hold|cancelled|canceled|closed)\b"), "E-CLOSED"),
     (re.compile(r"\bwarehouse\b"), "E-WH"),
     (re.compile(r"\b(?:uom|unit of measure)\b"), "E-UOM"),
-    (re.compile(r"\b(?:batch|heat)\b"), "E-BATCH"),
     (re.compile(r"\b(?:qty|quantity)\b"), "E-QTY"),
     (re.compile(r"\b(?:reason|scrap)\b"), "E-REASON"),
     (re.compile(r"\b(?:finished goods|qc hold)\b"), "E-QC"),
@@ -153,11 +159,25 @@ _KEYWORD_RULES = (
 )
 
 
+def is_transient_exception(exc):
+    """Return True only for genuine network/timeout errors or retryable HTTP 408/429/5xx."""
+    if exc is None:
+        return False
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 429) or (500 <= exc.code <= 599)
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException):
+            return is_transient_exception(reason)
+        return False
+    return isinstance(exc, TRANSIENT_EXCEPTIONS)
+
+
 def get_error_entry(code):
-    """Return the catalogue entry for `code`, falling back to E-TIMEOUT for unknown codes."""
+    """Return the catalogue entry for `code`, or a neutral entry for unknown codes."""
     if isinstance(code, str) and code in ERROR_CATALOGUE:
         return ERROR_CATALOGUE[code]
-    return ERROR_CATALOGUE["E-TIMEOUT"]
+    return dict(_UNKNOWN_ERROR_ENTRY, code=code if isinstance(code, str) else "")
 
 
 def catalogue_explanation(code):
@@ -174,19 +194,28 @@ def catalogue_action(code):
 
 def classify_failure(status="", code="", exc=None):
     """Classify a failure using ERROR_CATALOGUE as the single source of truth."""
-    if exc is not None and isinstance(exc, TRANSIENT_EXCEPTIONS):
-        return "retryable"
+    if status == "Business Rejected":
+        return "business"
     if code == "E-AUTH":
         return "auth"
     entry = ERROR_CATALOGUE.get(code)
     if entry is not None:
         if entry["retry"]:
             return "retryable"
+        if entry["status"] == "Posted":
+            return "posted"
         if entry["status"] == "Business Rejected":
             return "business"
         return "technical"
-    if status == "Business Rejected":
-        return "business"
+    if exc is not None:
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in (401, 403):
+                return "auth"
+            if exc.code in (408, 429) or (500 <= exc.code <= 599):
+                return "retryable"
+            return "technical"
+        if is_transient_exception(exc):
+            return "retryable"
     return "technical"
 
 
@@ -205,13 +234,19 @@ def _as_int_status(raw_status):
 def map_jinchen_error(raw_response=None, exc=None):
     """Map a raw Jinchen reply or exception to one of the 16 catalogue codes."""
     if exc is not None:
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in (401, 403):
+                entry = ERROR_CATALOGUE["E-AUTH"]
+                return dict(entry, message=entry["explanation"])
+            entry = ERROR_CATALOGUE["E-TIMEOUT"]
+            return dict(entry, message=entry["explanation"])
         if isinstance(exc, urllib.error.URLError):
             reason = exc.reason
             if isinstance(reason, BaseException):
                 return map_jinchen_error(raw_response=raw_response, exc=reason)
             if isinstance(reason, str):
                 return map_jinchen_error(raw_response=reason)
-        if isinstance(exc, TRANSIENT_EXCEPTIONS):
+        if is_transient_exception(exc):
             entry = ERROR_CATALOGUE["E-TIMEOUT"]
             return dict(entry, message=entry["explanation"])
         entry = ERROR_CATALOGUE["E-TIMEOUT"]

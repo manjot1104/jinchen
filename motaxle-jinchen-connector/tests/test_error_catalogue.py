@@ -13,6 +13,7 @@ from connector.error_catalogue import (
     ERROR_CATALOGUE,
     classify_failure,
     get_error_entry,
+    is_transient_exception,
     map_jinchen_error,
 )
 from connector.poc import Connector, LogRow, RAW, WIP
@@ -77,7 +78,7 @@ class ErrorCatalogueTests(unittest.TestCase):
         self.assertEqual((replayed["status"], replayed["code"]), ("Posted", ""))
         self.assertEqual(exception_view.exception_list(c), [])
 
-    def test_http_statuses_and_transport_exceptions_map_to_technical_failed(self):
+    def test_http_statuses_and_network_exceptions_map_and_classify_correctly(self):
         for status in (408, 429, 500, 502, 503, 504):
             mapped = map_jinchen_error(raw_response={"http_status": status})
             self.assertEqual((mapped["code"], mapped["status"]), ("E-TIMEOUT", "Technical Failed"), status)
@@ -89,13 +90,46 @@ class ErrorCatalogueTests(unittest.TestCase):
         for exc in (
             http.client.RemoteDisconnected("drop"),
             urllib.error.URLError(socket.timeout("timed out")),
-            OSError("Network is unreachable"),
+            socket.gaierror("dns failed"),
             ssl.SSLError("SSL handshake failed"),
+            ConnectionError("reset"),
+            TimeoutError("timed out"),
         ):
+            self.assertTrue(is_transient_exception(exc), type(exc))
             mapped = map_jinchen_error(exc=exc)
             self.assertEqual((mapped["code"], mapped["status"]), ("E-TIMEOUT", "Technical Failed"), type(exc))
 
-    def test_malformed_or_unknown_external_errors_fall_back_to_technical_failed_timeout(self):
+        # Finding 1 regression: code precedence, HTTPError statuses, and local exceptions never retry
+        self.assertEqual(
+            classify_failure(code="E-AUTH", exc=urllib.error.HTTPError("http://x", 401, "Unauthorized", {}, None)),
+            "auth",
+        )
+        self.assertEqual(
+            classify_failure(exc=urllib.error.HTTPError("http://x", 403, "Forbidden", {}, None)),
+            "auth",
+        )
+        self.assertEqual(
+            classify_failure(exc=urllib.error.HTTPError("http://x", 400, "Bad Request", {}, None)),
+            "technical",
+        )
+        self.assertEqual(
+            classify_failure(exc=urllib.error.HTTPError("http://x", 408, "Timeout", {}, None)),
+            "retryable",
+        )
+        self.assertEqual(
+            classify_failure(exc=urllib.error.HTTPError("http://x", 429, "Rate Limit", {}, None)),
+            "retryable",
+        )
+        self.assertEqual(
+            classify_failure(exc=urllib.error.HTTPError("http://x", 500, "Server Error", {}, None)),
+            "retryable",
+        )
+        self.assertEqual(classify_failure(exc=FileNotFoundError("x")), "technical")
+        self.assertEqual(classify_failure(exc=PermissionError("x")), "technical")
+        self.assertEqual(classify_failure(exc=KeyError("x")), "technical")
+        self.assertEqual(classify_failure(exc=TimeoutError("timed out")), "retryable")
+
+    def test_malformed_or_unknown_external_errors_and_unknown_code_fallback(self):
         for weird in (
             None,
             123,
@@ -106,19 +140,59 @@ class ErrorCatalogueTests(unittest.TestCase):
             mapped = map_jinchen_error(raw_response=weird)
             self.assertIn(mapped["code"], ERROR_CATALOGUE)
             self.assertEqual((mapped["code"], mapped["status"]), ("E-TIMEOUT", "Technical Failed"))
-        self.assertEqual(get_error_entry("E-NONEXISTENT")["code"], "E-TIMEOUT")
 
-    def test_keyword_matching_uses_whole_words_and_specific_precedence(self):
-        # Counterexamples from review:
+        # Finding 3: Unknown codes get neutral entry, never E-TIMEOUT
+        unknown = get_error_entry("JX-77")
+        self.assertEqual(unknown["code"], "JX-77")
+        self.assertFalse(unknown["retry"])
+        self.assertNotIn("timed out", unknown["explanation"].lower())
+        self.assertNotIn("automatic retries", unknown["action"].lower())
+
+        c = Connector()
+        c.log.append(
+            LogRow(
+                ref="J-UNK",
+                work_order="WO-2401",
+                kind="issue",
+                status="Business Rejected",
+                code="JX-77",
+                document="",
+                repeat_key="J-UNK|WO-2401|issue",
+                payload=_issue_msg(ref="J-UNK"),
+                received={"item": "ST-20", "qty": 10, "uom": "Kg"},
+            )
+        )
+        listed = exception_view.exception_list(c)
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["code"], "JX-77")
+        self.assertEqual(listed[0]["status"], "Business Rejected")
+        self.assertIn("Unknown error code", listed[0]["explanation"])
+        self.assertNotIn("timed out", listed[0]["explanation"].lower())
+        self.assertNotIn("automatic retries", listed[0]["action"].lower())
+
+    def test_keyword_matching_uses_whole_words_and_never_maps_free_text_to_edup(self):
+        # Finding 2: Duplicate serial/batch wording maps to Business Rejected (E-SERIAL/E-BATCH), never E-DUP
+        for text, expected_code in (
+            ("Duplicate serial number SN-9", "E-SERIAL"),
+            ("Serial SN-9 already posted", "E-SERIAL"),
+            ("Duplicate batch B-1 for work order", "E-BATCH"),
+            ("duplicate batch already posted", "E-BATCH"),
+        ):
+            mapped = map_jinchen_error(raw_response={"error": text})
+            self.assertEqual((mapped["code"], mapped["status"]), (expected_code, "Business Rejected"), text)
+
+        # Explicit Jinchen E-DUP code remains supported
+        explicit_dup = map_jinchen_error(raw_response={"code": "E-DUP", "error": "Already posted"})
+        self.assertEqual((explicit_dup["code"], explicit_dup["status"]), ("E-DUP", "Posted"))
+
+        # Other keyword counterexamples:
         self.assertEqual(map_jinchen_error(raw_response={"error": "Client not authorised"})["code"], "E-AUTH")
         self.assertEqual(map_jinchen_error(raw_response={"error": "author signature missing"})["code"], "E-TIMEOUT")
         self.assertEqual(map_jinchen_error(raw_response={"error": "warehouse has not enough free stock"})["code"], "E-STOCK")
-        self.assertEqual(map_jinchen_error(raw_response={"error": "duplicate batch already posted"})["code"], "E-DUP")
         self.assertEqual(map_jinchen_error(raw_response={"error": "Error at UNIT-5"})["code"], "E-TIMEOUT")
         self.assertEqual(map_jinchen_error(raw_response={"error": "Item not on the BOM"})["code"], "E-ITEM")
         self.assertEqual(map_jinchen_error(raw_response={"error": "BOM mismatch"})["code"], "E-BOM")
 
-        # Additional positive keyword coverage across the catalogue:
         cases = [
             ("wrong unit of measure", "E-UOM"),
             ("invalid warehouse", "E-WH"),
@@ -139,9 +213,11 @@ class ErrorCatalogueTests(unittest.TestCase):
         self.assertEqual(classify_failure(code="E-TIMEOUT"), "retryable")
         self.assertEqual(classify_failure(code="E-AUTH"), "auth")
         self.assertEqual(classify_failure(code="E-ITEM"), "business")
-        self.assertEqual(classify_failure(exc=TimeoutError("timed out")), "retryable")
-        self.assertEqual(classify_failure(status="Business Rejected", code=""), "business")
-        self.assertEqual(classify_failure(status="Technical Failed", code=""), "technical")
+        self.assertEqual(classify_failure(code="E-BOM"), "business")
+        self.assertEqual(classify_failure(code="E-SERIAL"), "business")
+        self.assertEqual(classify_failure(code="E-AMEND"), "business")
+        self.assertEqual(classify_failure(code="E-DUP"), "posted")
+        self.assertEqual(classify_failure(status="Business Rejected", code="E-TIMEOUT"), "business")
 
     def test_exception_list_and_desk_page_show_explanation_and_action(self):
         c = Connector()
