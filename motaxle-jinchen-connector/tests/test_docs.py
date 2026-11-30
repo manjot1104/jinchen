@@ -36,16 +36,28 @@ class MessageContractDoc(unittest.TestCase):
             self.assertIn(sentence, code)
 
     def test_the_sixteen_codes_are_listed(self):
-        codes = re.findall(r"^\| (E-[A-Z]+) \|", self.text, re.M)
-        expected = [
-            "E-DUP", "E-ITEM", "E-UOM", "E-WH", "E-BATCH", "E-STOCK",
-            "E-QTY", "E-OP", "E-REASON", "E-QC", "E-BOM", "E-CLOSED",
-            "E-SERIAL", "E-AMEND", "E-AUTH", "E-TIMEOUT",
-        ]
-        self.assertEqual(codes, expected)
-        code = read(PROJECT / "connector" / "poc.py")
-        used = set(re.findall(r'"(E-[A-Z]+)"', code))
-        self.assertTrue(used.issubset(set(codes)))
+        from connector.error_catalogue import ERROR_CATALOGUE
+
+        rows = re.findall(
+            r"^\| (E-[A-Z]+) \| (Yes|No) \| ([^|]+) \| ([^|]+) \|$",
+            self.text,
+            re.M,
+        )
+        codes = [row[0] for row in rows]
+        self.assertEqual(codes, list(ERROR_CATALOGUE))
+        for code, retry_text, _meaning, action_text in rows:
+            entry = ERROR_CATALOGUE[code]
+            self.assertEqual(retry_text == "Yes", entry["retry"], code)
+            self.assertEqual(action_text.strip(), entry["action"], code)
+
+        poc_code = read(PROJECT / "connector" / "poc.py")
+        catalogue_code = read(PROJECT / "connector" / "error_catalogue.py")
+        used_in_poc = set(re.findall(r'"(E-[A-Z]+)"', poc_code))
+        used_in_catalogue = set(re.findall(r'"(E-[A-Z]+)"', catalogue_code))
+        self.assertTrue(used_in_poc.issubset(set(codes)))
+        self.assertEqual(set(codes), used_in_catalogue)
+        deferred_or_transport = {"E-BOM", "E-SERIAL", "E-AMEND", "E-AUTH", "E-TIMEOUT"}
+        self.assertTrue((set(codes) - deferred_or_transport).issubset(used_in_poc))
 
 
 class ReadmeAndRunBook(unittest.TestCase):

@@ -1,7 +1,10 @@
 """Complete 16-code error catalogue and raw Jinchen failure mapper (US-028)."""
 
 import http.client
+import re
 import socket
+import ssl
+import urllib.error
 
 ERROR_CATALOGUE = {
     "E-DUP": {
@@ -124,14 +127,37 @@ TRANSIENT_EXCEPTIONS = (
     TimeoutError,
     socket.timeout,
     http.client.RemoteDisconnected,
+    ssl.SSLError,
+    urllib.error.URLError,
+    OSError,
+)
+
+_KEYWORD_RULES = (
+    # Specific multi-word / higher-priority phrases first
+    (re.compile(r"\b(?:not enough (?:free )?stock|insufficient stock|shortage)\b"), "E-STOCK"),
+    (re.compile(r"\b(?:duplicate|already posted|already confirmed)\b"), "E-DUP"),
+    (re.compile(r"\b(?:not on the bom|unknown item|invalid item|unknown message)\b"), "E-ITEM"),
+    (re.compile(r"\b(?:unauthorized|unauthorised|not authori[sz]ed|forbidden|authentication|invalid credentials|invalid token)\b"), "E-AUTH"),
+    (re.compile(r"\b(?:timeout|timed out|connection reset|temporarily unavailable|service unavailable)\b"), "E-TIMEOUT"),
+    (re.compile(r"\b(?:bom missing|bom draft|bom cancelled|bom canceled|bill of material|bom)\b"), "E-BOM"),
+    (re.compile(r"\bserial\b"), "E-SERIAL"),
+    (re.compile(r"\bamend(?:ment)?\b"), "E-AMEND"),
+    (re.compile(r"\b(?:on hold|cancelled|canceled|closed)\b"), "E-CLOSED"),
+    (re.compile(r"\bwarehouse\b"), "E-WH"),
+    (re.compile(r"\b(?:uom|unit of measure)\b"), "E-UOM"),
+    (re.compile(r"\b(?:batch|heat)\b"), "E-BATCH"),
+    (re.compile(r"\b(?:qty|quantity)\b"), "E-QTY"),
+    (re.compile(r"\b(?:reason|scrap)\b"), "E-REASON"),
+    (re.compile(r"\b(?:finished goods|qc hold)\b"), "E-QC"),
+    (re.compile(r"\b(?:operation|route)\b"), "E-OP"),
 )
 
 
 def get_error_entry(code):
-    """Return the catalogue entry for `code`, falling back to E-ITEM for unknown codes."""
+    """Return the catalogue entry for `code`, falling back to E-TIMEOUT for unknown codes."""
     if isinstance(code, str) and code in ERROR_CATALOGUE:
         return ERROR_CATALOGUE[code]
-    return ERROR_CATALOGUE["E-ITEM"]
+    return ERROR_CATALOGUE["E-TIMEOUT"]
 
 
 def catalogue_explanation(code):
@@ -146,9 +172,48 @@ def catalogue_action(code):
     return get_error_entry(code)["action"]
 
 
+def classify_failure(status="", code="", exc=None):
+    """Classify a failure using ERROR_CATALOGUE as the single source of truth."""
+    if exc is not None and isinstance(exc, TRANSIENT_EXCEPTIONS):
+        return "retryable"
+    if code == "E-AUTH":
+        return "auth"
+    entry = ERROR_CATALOGUE.get(code)
+    if entry is not None:
+        if entry["retry"]:
+            return "retryable"
+        if entry["status"] == "Business Rejected":
+            return "business"
+        return "technical"
+    if status == "Business Rejected":
+        return "business"
+    return "technical"
+
+
+def _as_int_status(raw_status):
+    if isinstance(raw_status, bool) or raw_status is None:
+        return None
+    if isinstance(raw_status, int):
+        return raw_status
+    if isinstance(raw_status, str):
+        text = raw_status.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
 def map_jinchen_error(raw_response=None, exc=None):
     """Map a raw Jinchen reply or exception to one of the 16 catalogue codes."""
-    if exc is not None and isinstance(exc, TRANSIENT_EXCEPTIONS):
+    if exc is not None:
+        if isinstance(exc, urllib.error.URLError):
+            reason = exc.reason
+            if isinstance(reason, BaseException):
+                return map_jinchen_error(raw_response=raw_response, exc=reason)
+            if isinstance(reason, str):
+                return map_jinchen_error(raw_response=reason)
+        if isinstance(exc, TRANSIENT_EXCEPTIONS):
+            entry = ERROR_CATALOGUE["E-TIMEOUT"]
+            return dict(entry, message=entry["explanation"])
         entry = ERROR_CATALOGUE["E-TIMEOUT"]
         return dict(entry, message=entry["explanation"])
 
@@ -158,44 +223,31 @@ def map_jinchen_error(raw_response=None, exc=None):
             entry = ERROR_CATALOGUE[raw_code]
             return dict(entry, message=entry["explanation"])
 
-        http_status = raw_response.get("http_status") or raw_response.get("status_code")
+        http_status = _as_int_status(
+            raw_response.get("http_status")
+            if raw_response.get("http_status") is not None
+            else raw_response.get("status_code")
+        )
         if http_status in (401, 403):
             entry = ERROR_CATALOGUE["E-AUTH"]
             return dict(entry, message=entry["explanation"])
-        if http_status in (408, 504):
+        if http_status in (408, 429) or (http_status is not None and 500 <= http_status <= 599):
             entry = ERROR_CATALOGUE["E-TIMEOUT"]
             return dict(entry, message=entry["explanation"])
 
         blob = " ".join(
             str(raw_response.get(k) or "")
-            for k in ("error", "reason", "message", "detail", "status")
+            for k in ("error", "reason", "message", "detail")
         ).lower()
     elif isinstance(raw_response, str):
         blob = raw_response.lower()
     else:
         blob = ""
 
-    keyword_map = (
-        (("auth", "unauthorized", "forbidden", "credential", "token"), "E-AUTH"),
-        (("timeout", "timed out", "connection reset", "temporarily unavailable"), "E-TIMEOUT"),
-        (("bom", "bill of material"), "E-BOM"),
-        (("serial",), "E-SERIAL"),
-        (("amend",), "E-AMEND"),
-        (("closed", "on hold", "cancelled", "canceled"), "E-CLOSED"),
-        (("warehouse",), "E-WH"),
-        (("uom", "unit"), "E-UOM"),
-        (("batch", "heat"), "E-BATCH"),
-        (("stock", "shortage", "insufficient"), "E-STOCK"),
-        (("qty", "quantity"), "E-QTY"),
-        (("reason", "scrap"), "E-REASON"),
-        (("finished goods", "qc"), "E-QC"),
-        (("operation", "route"), "E-OP"),
-        (("duplicate", "already posted"), "E-DUP"),
-    )
-    for words, mapped_code in keyword_map:
-        if any(word in blob for word in words):
+    for pattern, mapped_code in _KEYWORD_RULES:
+        if pattern.search(blob):
             entry = ERROR_CATALOGUE[mapped_code]
             return dict(entry, message=entry["explanation"])
 
-    entry = ERROR_CATALOGUE["E-ITEM"]
+    entry = ERROR_CATALOGUE["E-TIMEOUT"]
     return dict(entry, message=entry["explanation"])

@@ -898,12 +898,12 @@ function paintExceptions() {
     '<p>Acting as <select id="replay-role">' + roleOptions + "</select></p>" +
     '<p class="muted">Posted rows are not listed. A row leaves the list once a replay posts it. Only Support can open the payload or replay.</p>' +
     (rows.length
-      ? "<table><tr><th>Work order</th><th>Message</th><th>Item and qty</th><th>Code</th><th>Explanation</th><th>Age (h)</th><th>Status</th><th></th></tr>" +
+      ? "<table><tr><th>Work order</th><th>Message</th><th>Item and qty</th><th>Code</th><th>Explanation</th><th>Action</th><th>Age (h)</th><th>Status</th><th></th></tr>" +
         rows.map(function (row) {
           const qty = row.item ? esc(row.item) + " " + esc(row.qty) + " " + esc(row.uom) : "-";
           const age = row.age_hours === null ? "-" : esc(row.age_hours);
           return "<tr><td>" + esc(row.work_order || "-") + "</td><td>" + esc(row.message || "-") + "</td><td>" + qty +
-            "</td><td>" + esc(row.code) + "</td><td>" + esc(row.explanation || "-") + "</td><td>" + age + "</td><td>" + esc(row.status) + "</td><td>" +
+            "</td><td>" + esc(row.code) + "</td><td>" + esc(row.explanation || "-") + "</td><td>" + esc(row.action || "-") + "</td><td>" + age + "</td><td>" + esc(row.status) + "</td><td>" +
             '<button type="button" data-payload="' + row.row + '">Payload</button> ' +
             '<button class="send" type="button" data-replay="' + row.row + '">Replay</button></td></tr>';
         }).join("") + "</table>"

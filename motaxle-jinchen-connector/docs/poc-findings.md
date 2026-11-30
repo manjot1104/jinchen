@@ -47,8 +47,8 @@ Things the POC found that the plan did not say, and what we did about each.
 
 | State | Stories | Meaning |
 |---|---|---|
-| Done | 51 | Built, tested and merged, and Done in Linear. |
-| Open | 7 | In Linear, not finished. Listed below. |
+| Done | 52 | Built, tested and merged, and Done in Linear. |
+| Open | 6 | In Linear, not finished. Listed below. |
 | On hold | 30 | Needs the ERPNext test site (Part B) or the Jinchen API pack. On hold until the client confirms the project. Not in Linear. |
 | Canceled | 3 | Cannot be done by the team in the POC, or not needed while it is a POC. |
 | **Total** | **91** | US-001 to US-091. |
@@ -59,7 +59,7 @@ Things the POC found that the plan did not say, and what we did about each.
 |---|---|---|
 | US-027 Retry and Dead status | PR #25: run the retries through the connector so each attempt is a log row. | Ananya |
 | US-031 Notification rules | PR #23: wire the rules to the log and the desk. | Ananya |
-| US-028 Error-code catalogue | Add E-BOM, E-SERIAL, E-AMEND, E-AUTH and E-TIMEOUT (16 codes in all). US-027 and US-031 need these codes. | Ananya |
+| US-028 Error-code catalogue | 16-code catalogue (adds E-BOM, E-SERIAL, E-AMEND, E-AUTH and E-TIMEOUT), response mapping, retry classification and Desk Action column. US-027 and US-031 build on this list. | Ananya |
 | US-030 Switch audit and notice | Store who moved a switch and when, and notify. | Ananya |
 | US-053 Counts and log screens | Screens over the message log. | Ananya |
 | US-077, US-083 | Built and merged in PR #13. Only the Linear status is left. | Ananya |
@@ -111,12 +111,12 @@ The floor walk (US-009) was canceled: it needs the factory floor. The interface 
 | Messages arrive as JSON files in `inbox/in`. | Jinchen's real transport, with retry and Dead (US-027). |
 | The role is picked on the desk; there is no sign-in. | Roles from the ERPNext user (US-015, US-059). |
 | The log and ledger are files on one laptop. | A durable store on the connector host (US-024 is ready to run as its own unit). |
-| 16 error codes. | 16 codes (US-028). |
+| 16 error codes. | 16 codes (US-028, Done). |
 | Times are the laptop's local time. | One agreed time zone. |
 
 ## Recommended next steps
 
-1. Finish US-028 first, then US-027 and US-031 on top of it, so the three use one code list and the log on `main`. Then US-030 and US-053.
+1. US-028 is done; US-027 and US-031 build on its 16-code catalogue and the log on `main`. Then US-030 and US-053.
 2. Keep everything in sections 1 to 3 on hold until the client confirms the project.
 3. Once it is confirmed: send the Jinchen API request, get the four Part B items (D-3), run the client demo from [poc-acceptance.md](poc-acceptance.md) and collect the signatures.
 4. When the test site arrives, start with US-015 to US-020 in that order, then US-026, then the inbound messages.
@@ -154,7 +154,7 @@ State is one of Done, Open, On hold or Canceled. "Linear" is the issue, or `-` w
 | US-025 | Persistent message log | Must | Done | PRI-169 | - |
 | US-026 | Repeat rule against ERPNext stock entries with forced log failure | Must | On hold | - | Part B test site; on hold until the client confirms |
 | US-027 | Retry for technical failures and Dead status | Must | Open | PRI-168 | Ananya. PR #25, changes requested |
-| US-028 | Complete error-code catalogue | Must | Open | PRI-167 | Ananya. Not started |
+| US-028 | Complete error-code catalogue | Must | Done | PRI-167 | Ananya. 16-code catalogue, mapping, retry classification, and Desk Action column |
 | US-029 | Exception list, health view and replay | Must | Done | PRI-166 | - |
 | US-030 | Switch A and Switch B with audit and notification | Must | Open | PRI-165 | Ananya. Not started |
 | US-031 | Notification rules | Could | Open | PRI-164 | Ananya. PR #23, changes requested |

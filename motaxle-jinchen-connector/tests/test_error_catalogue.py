@@ -1,16 +1,21 @@
 """Regression tests for the Complete 16-Code Error Catalogue (US-028)."""
 
 import http.client
+import socket
+import ssl
 import unittest
+import urllib.error
 
+import server
 from connector import exceptions as exception_view
 from connector.error_catalogue import (
     CATALOGUE_CODES,
     ERROR_CATALOGUE,
+    classify_failure,
     get_error_entry,
     map_jinchen_error,
 )
-from connector.poc import Connector, RAW, WIP
+from connector.poc import Connector, LogRow, RAW, WIP
 
 
 def _issue_msg(ref="J-100", **extra):
@@ -29,78 +34,68 @@ def _issue_msg(ref="J-100", **extra):
     return msg
 
 
-def _receipt_msg(ref="C-1", batch="B-1", **extra):
-    msg = {
-        "kind": "receipt",
-        "id": ref,
-        "work_order": "WO-2401",
-        "item": "CR-100",
-        "qty": 10,
-        "uom": "Nos",
-        "batch": batch,
-    }
-    msg.update(extra)
-    return msg
-
-
 class ErrorCatalogueTests(unittest.TestCase):
     def test_exactly_16_codes_defined_with_plan_retry_flags_and_explanations(self):
-        expected_codes = (
-            "E-DUP", "E-ITEM", "E-UOM", "E-WH", "E-BATCH", "E-STOCK",
-            "E-QTY", "E-OP", "E-REASON", "E-QC", "E-BOM", "E-CLOSED",
-            "E-SERIAL", "E-AMEND", "E-AUTH", "E-TIMEOUT",
-        )
         self.assertEqual(len(ERROR_CATALOGUE), 16)
-        self.assertEqual(CATALOGUE_CODES, expected_codes)
+        self.assertEqual(CATALOGUE_CODES, tuple(ERROR_CATALOGUE))
 
         for code, entry in ERROR_CATALOGUE.items():
             self.assertEqual(entry["code"], code)
             self.assertTrue(entry["explanation"])
             self.assertTrue(entry["action"])
+            self.assertIn(entry["status"], ("Posted", "Business Rejected", "Technical Failed"))
             self.assertIsInstance(entry["retry"], bool)
             self.assertEqual(entry["retry"], code == "E-TIMEOUT")
 
-    def test_six_new_codes_actually_triggered_and_mapped(self):
+    def test_jinchen_reply_field_does_not_simulate_transport_failure_and_edup_stays_first(self):
         c = Connector()
+        first = c.process(_issue_msg(ref="J-1", jinchen_reply={"http_status": 504, "error": "Gateway timeout"}))
+        self.assertEqual(first.status, "Posted")
+        self.assertEqual(first.code, "")
 
-        # 1. E-BOM
-        bom_res = c.process(_issue_msg(ref="J-BOM", bom="WRONG-BOM"))
-        self.assertEqual((bom_res.status, bom_res.code), ("Business Rejected", "E-BOM"))
+        # Resending an already-posted message returns E-DUP before any other mapping.
+        dup = c.process(_issue_msg(ref="J-1"))
+        self.assertEqual((dup.status, dup.code), ("Posted", "E-DUP"))
+        self.assertEqual(dup.document, first.document)
 
-        # 2. E-AMEND
-        amend_res = c.process(_issue_msg(ref="J-AMEND", amendment=True))
-        self.assertEqual((amend_res.status, amend_res.code), ("Business Rejected", "E-AMEND"))
+    def test_replay_of_technical_failed_row_succeeds_once_recovered(self):
+        c = Connector()
+        c.log.append(
+            LogRow(
+                ref="J-TO-1",
+                work_order="WO-2401",
+                kind="issue",
+                status="Technical Failed",
+                code="E-TIMEOUT",
+                document="",
+                repeat_key="J-TO-1|WO-2401|issue",
+                payload=_issue_msg(ref="J-TO-1"),
+                received={"item": "ST-20", "qty": 10, "uom": "Kg"},
+            )
+        )
+        replayed = exception_view.replay(c, 0, "Support")
+        self.assertEqual((replayed["status"], replayed["code"]), ("Posted", ""))
+        self.assertEqual(exception_view.exception_list(c), [])
 
-        # 3. E-SERIAL (missing and duplicate serial)
-        ser_missing = c.process(_receipt_msg(ref="C-SER-1", batch="B-10", serial="   "))
-        self.assertEqual((ser_missing.status, ser_missing.code), ("Business Rejected", "E-SERIAL"))
-        ser_ok = c.process(_receipt_msg(ref="C-SER-2", batch="B-11", serial="SN-001"))
-        self.assertEqual(ser_ok.status, "Posted")
-        ser_dup = c.process(_receipt_msg(ref="C-SER-3", batch="B-12", serial="SN-001"))
-        self.assertEqual((ser_dup.status, ser_dup.code), ("Business Rejected", "E-SERIAL"))
+    def test_http_statuses_and_transport_exceptions_map_to_technical_failed(self):
+        for status in (408, 429, 500, 502, 503, 504):
+            mapped = map_jinchen_error(raw_response={"http_status": status})
+            self.assertEqual((mapped["code"], mapped["status"]), ("E-TIMEOUT", "Technical Failed"), status)
 
-        # 4. E-CLOSED
-        c.process({"kind": "hold", "id": "H-1", "work_order": "WO-2401"})
-        closed_res = c.process(_issue_msg(ref="J-CLOSED"))
-        self.assertEqual((closed_res.status, closed_res.code), ("Business Rejected", "E-CLOSED"))
+        for auth_status in (401, 403, "401", "403"):
+            mapped = map_jinchen_error(raw_response={"http_status": auth_status})
+            self.assertEqual((mapped["code"], mapped["status"]), ("E-AUTH", "Technical Failed"), auth_status)
 
-        # 5. E-AUTH via raw Jinchen reply
-        c.process({"kind": "resume", "id": "RS-1", "work_order": "WO-2401"})
-        auth_res = c.process(_issue_msg(
-            ref="J-AUTH",
-            jinchen_reply={"http_status": 401, "error": "Unauthorized token"},
-        ))
-        self.assertEqual((auth_res.status, auth_res.code), ("Technical Failed", "E-AUTH"))
+        for exc in (
+            http.client.RemoteDisconnected("drop"),
+            urllib.error.URLError(socket.timeout("timed out")),
+            OSError("Network is unreachable"),
+            ssl.SSLError("SSL handshake failed"),
+        ):
+            mapped = map_jinchen_error(exc=exc)
+            self.assertEqual((mapped["code"], mapped["status"]), ("E-TIMEOUT", "Technical Failed"), type(exc))
 
-        # 6. E-TIMEOUT via raw Jinchen reply and transient exception
-        timeout_res = c.process(_issue_msg(
-            ref="J-TO",
-            jinchen_reply={"http_status": 504, "error": "Gateway timeout"},
-        ))
-        self.assertEqual((timeout_res.status, timeout_res.code), ("Technical Failed", "E-TIMEOUT"))
-        self.assertEqual(map_jinchen_error(exc=http.client.RemoteDisconnected("drop"))["code"], "E-TIMEOUT")
-
-    def test_malformed_or_random_external_errors_never_produce_non_catalogue_codes(self):
+    def test_malformed_or_unknown_external_errors_fall_back_to_technical_failed_timeout(self):
         for weird in (
             None,
             123,
@@ -110,21 +105,70 @@ class ErrorCatalogueTests(unittest.TestCase):
         ):
             mapped = map_jinchen_error(raw_response=weird)
             self.assertIn(mapped["code"], ERROR_CATALOGUE)
-            self.assertEqual(mapped["code"], "E-ITEM")
-        self.assertEqual(get_error_entry("E-NONEXISTENT")["code"], "E-ITEM")
+            self.assertEqual((mapped["code"], mapped["status"]), ("E-TIMEOUT", "Technical Failed"))
+        self.assertEqual(get_error_entry("E-NONEXISTENT")["code"], "E-TIMEOUT")
 
-    def test_raw_jinchen_reply_preserved_in_payload_and_exception_list_shows_explanation(self):
+    def test_keyword_matching_uses_whole_words_and_specific_precedence(self):
+        # Counterexamples from review:
+        self.assertEqual(map_jinchen_error(raw_response={"error": "Client not authorised"})["code"], "E-AUTH")
+        self.assertEqual(map_jinchen_error(raw_response={"error": "author signature missing"})["code"], "E-TIMEOUT")
+        self.assertEqual(map_jinchen_error(raw_response={"error": "warehouse has not enough free stock"})["code"], "E-STOCK")
+        self.assertEqual(map_jinchen_error(raw_response={"error": "duplicate batch already posted"})["code"], "E-DUP")
+        self.assertEqual(map_jinchen_error(raw_response={"error": "Error at UNIT-5"})["code"], "E-TIMEOUT")
+        self.assertEqual(map_jinchen_error(raw_response={"error": "Item not on the BOM"})["code"], "E-ITEM")
+        self.assertEqual(map_jinchen_error(raw_response={"error": "BOM mismatch"})["code"], "E-BOM")
+
+        # Additional positive keyword coverage across the catalogue:
+        cases = [
+            ("wrong unit of measure", "E-UOM"),
+            ("invalid warehouse", "E-WH"),
+            ("missing heat number", "E-BATCH"),
+            ("quantity exceeds limit", "E-QTY"),
+            ("invalid operation route", "E-OP"),
+            ("missing scrap reason", "E-REASON"),
+            ("Final QC Hold required", "E-QC"),
+            ("work order closed", "E-CLOSED"),
+            ("invalid serial number", "E-SERIAL"),
+            ("post-issue amendment", "E-AMEND"),
+            ("unknown item code", "E-ITEM"),
+        ]
+        for msg, expected_code in cases:
+            self.assertEqual(map_jinchen_error(raw_response={"error": msg})["code"], expected_code, msg)
+
+    def test_classify_failure_derives_from_catalogue(self):
+        self.assertEqual(classify_failure(code="E-TIMEOUT"), "retryable")
+        self.assertEqual(classify_failure(code="E-AUTH"), "auth")
+        self.assertEqual(classify_failure(code="E-ITEM"), "business")
+        self.assertEqual(classify_failure(exc=TimeoutError("timed out")), "retryable")
+        self.assertEqual(classify_failure(status="Business Rejected", code=""), "business")
+        self.assertEqual(classify_failure(status="Technical Failed", code=""), "technical")
+
+    def test_exception_list_and_desk_page_show_explanation_and_action(self):
         c = Connector()
         raw_reply = {"http_status": 504, "error": "Upstream Jinchen gateway timed out", "trace": "gw-42"}
-        c.process(_issue_msg(ref="J-RAW", jinchen_reply=raw_reply))
+        c.log.append(
+            LogRow(
+                ref="J-RAW",
+                work_order="WO-2401",
+                kind="issue",
+                status="Technical Failed",
+                code="E-TIMEOUT",
+                document="",
+                repeat_key="J-RAW|WO-2401|issue",
+                payload=_issue_msg(ref="J-RAW", jinchen_reply=raw_reply),
+                received={"item": "ST-20", "qty": 10, "uom": "Kg"},
+            )
+        )
 
         listed = exception_view.exception_list(c)
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["code"], "E-TIMEOUT")
         self.assertEqual(listed[0]["explanation"], ERROR_CATALOGUE["E-TIMEOUT"]["explanation"])
-        self.assertIn("action", listed[0])
+        self.assertEqual(listed[0]["action"], ERROR_CATALOGUE["E-TIMEOUT"]["action"])
 
-        # Raw Jinchen reply remains accessible in payload for Support
+        self.assertIn("<th>Explanation</th><th>Action</th>", server.PAGE)
+        self.assertIn("row.action", server.PAGE)
+
         opened = exception_view.open_payload(c, listed[0]["row"], "Support")
         self.assertTrue(opened["ok"])
         self.assertEqual(opened["payload"]["jinchen_reply"], raw_reply)

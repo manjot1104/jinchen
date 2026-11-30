@@ -304,7 +304,6 @@ class Connector:
         self.log = []
         self._confirm_store = {}
         self.output_batches = {}
-        self._seen_serials = set()
         self.inspection_required = True
         self.log_file_error = False
         self._attempt_id = ""
@@ -748,16 +747,6 @@ class Connector:
             if not isinstance(kind, str):
                 return self._done("Business Rejected", "E-ITEM", "", "Unknown message.", ref, work_order, "", drop_log)
 
-            if "jinchen_reply" in message:
-                from connector.error_catalogue import map_jinchen_error
-                mapped = map_jinchen_error(message.get("jinchen_reply"))
-                if mapped["code"] != "E-DUP":
-                    return self._done(mapped["status"], mapped["code"], "", mapped["message"], ref, work_order, kind, drop_log)
-
-            if message.get("amendment"):
-                from connector.error_catalogue import get_error_entry
-                return self._done("Business Rejected", "E-AMEND", "", get_error_entry("E-AMEND")["explanation"], ref, work_order, kind, drop_log)
-
             existing = self.ledger.find(ref, work_order, kind)
             if existing and kind in ("issue", "return", "disposition", "receipt"):
                 return self._done("Posted", "E-DUP", existing.name, "Already posted. No second stock entry.", ref, work_order, kind, drop_log)
@@ -821,10 +810,6 @@ class Connector:
         target = message.get("to_warehouse") or ""
         if item != "ST-20":
             return self._done("Business Rejected", "E-ITEM", "", "Item does not match ST-20.", ref, work_order, "issue", drop_log)
-        bom = message.get("bom")
-        if message.get("bom_mismatch") or (bom not in (None, "", "BOM-CR-100", "ST-20")):
-            from connector.error_catalogue import get_error_entry
-            return self._done("Business Rejected", "E-BOM", "", get_error_entry("E-BOM")["explanation"], ref, work_order, "issue", drop_log)
         if message.get("uom") != "Kg":
             return self._done("Business Rejected", "E-UOM", "", "Issue unit must be Kg.", ref, work_order, "issue", drop_log)
         if source != RAW or target != WIP:
@@ -985,12 +970,6 @@ class Connector:
             return self._done("Business Rejected", "E-QC", "", "Saleable receipt is blocked. Hold stays with quality.", ref, work_order, "receipt", drop_log)
         if not batch:
             return self._done("Business Rejected", "E-BATCH", "", "Output batch is required.", ref, work_order, "receipt", drop_log)
-        if "serial" in message or message.get("serial_required"):
-            from connector.error_catalogue import get_error_entry
-            serial = message.get("serial")
-            if not isinstance(serial, str) or not serial.strip() or serial.strip() in self._seen_serials:
-                return self._done("Business Rejected", "E-SERIAL", "", get_error_entry("E-SERIAL")["explanation"], ref, work_order, "receipt", drop_log)
-            self._seen_serials.add(serial.strip())
         target = HOLD if self.inspection_required else FG
         entry = self.ledger.submit("receipt", ref, work_order, "CR-100", qty, "Nos", batch, "", target)
         self.output_batches[batch] = (work_order, entry.name)
