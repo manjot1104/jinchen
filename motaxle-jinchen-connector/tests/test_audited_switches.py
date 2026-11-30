@@ -240,12 +240,21 @@ class AuditedStopSwitchesTests(unittest.TestCase):
             self.assertEqual(desk2.switch_audit.pending_notifications, [])
             self.assertEqual(desk2.payload()["switch_notifications_warning"], "")
 
-            # Simulate partial delivery (1 of 3 recipients delivered for a 2nd event) + existing PR #23 notice
-            desk2.set_switch("A", False, actor="Manjot", reason="resume")
+            # Simulate partial delivery (only 1 of 3 recipients delivered for a 2nd event) + existing PR #23 notice
+            count = {"n": 0}
+            real_append2 = desk2.switch_audit._append_jsonl
+            def fail_after_one(path, record):
+                if Path(path).name == "notifications.jsonl":
+                    count["n"] += 1
+                    if count["n"] >= 2:
+                        raise OSError("partial failure")
+                return real_append2(path, record)
+
+            with mock.patch.object(desk2.switch_audit, "_append_jsonl", side_effect=fail_after_one):
+                desk2.set_switch("A", False, actor="Manjot", reason="resume")
             lines = mailbox_path.read_text(encoding="utf-8").splitlines()
-            # Keep first 3 (event 1) + only first notice of event 2, plus a PR #23 notification
             pr23_notice = json.dumps({"notification_id": "e_amend|x|Planner", "type": "e_amend", "recipient": "Planner"})
-            mailbox_path.write_text("\n".join(lines[:4] + [pr23_notice]) + "\n", encoding="utf-8")
+            mailbox_path.write_text("\n".join(lines + [pr23_notice]) + "\n", encoding="utf-8")
 
             desk3 = server.Desk(log_path=str(log_path))
             self.assertEqual(len(desk3.switch_audit.notifications), 6)
@@ -448,6 +457,80 @@ class AuditedStopSwitchesTests(unittest.TestCase):
             dup = desk.apply("dup-1", _issue_msg("J-WH-1", from_wh=RAW))
             self.assertEqual(dup["code"], "E-DUP")
             self.assertEqual(len(desk.connector.ledger.entries), 5)
+
+    def test_stale_tab_409_syncs_state_on_toggle_and_reset(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old_desk = server.DESK
+            server.DESK = server.Desk(log_path=str(Path(temp) / "log.jsonl"))
+            try:
+                # Tab 1 turns Switch A on; stale Tab 2 sends on=True and gets 409 with fresh switch_a=True
+                s1, b1 = _post_json("/api/switch", {"name": "A", "on": True, "actor": "Tab1"})
+                self.assertEqual((s1, b1["switch_a"]), (200, True))
+                s2, b2 = _post_json("/api/switch", {"name": "A", "on": True, "actor": "Tab2"})
+                self.assertEqual(s2, 409)
+                self.assertTrue(b2["switch_a"])
+                self.assertIn("already on", b2["error"])
+
+                # Reset while Switch A is on returns 409 with fresh switch_a=True
+                s_rst, b_rst = _post_json("/api/reset")
+                self.assertEqual(s_rst, 409)
+                self.assertTrue(b_rst["switch_a"])
+
+                # Tab 2 can then turn Switch A off cleanly
+                s3, b3 = _post_json("/api/switch", {"name": "A", "on": False, "actor": "Tab2"})
+                self.assertEqual((s3, b3["switch_a"]), (200, False))
+
+                # Client JS syncs state from 409 payload in both toggleSwitch() and reset.onclick
+                self.assertIn("state = Object.assign({}, data", server.PAGE)
+                self.assertIn("typeof data.switch_a === \"boolean\"", server.PAGE)
+            finally:
+                server.DESK = old_desk
+
+    def test_clearing_notifications_jsonl_does_not_resend_old_switch_notices(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            log_path = base / "log.jsonl"
+            mailbox_path = base / "notifications.jsonl"
+
+            desk1 = server.Desk(log_path=str(log_path))
+            desk1.set_switch("A", True, actor="Ananya", reason="on")
+            desk1.set_switch("A", False, actor="Ananya", reason="off")
+            desk1.set_switch("B", True, actor="Manjot", reason="on")
+            desk1.set_switch("B", False, actor="Manjot", reason="off")
+            self.assertEqual(len(mailbox_path.read_text(encoding="utf-8").splitlines()), 12)
+
+            # Simulate PR #23 Reset clearing notifications.jsonl, then restart Desk
+            desk1.reset()
+            self.assertFalse(mailbox_path.exists())
+            desk2 = server.Desk(log_path=str(log_path))
+            self.assertFalse(mailbox_path.exists())
+            self.assertEqual(desk2.switch_audit.notifications, [])
+
+            # New switch event after reset delivers its 3 new notifications
+            desk2.set_switch("A", True, actor="Ananya", reason="new")
+            self.assertEqual(len(mailbox_path.read_text(encoding="utf-8").splitlines()), 3)
+
+    def test_non_utf8_bytes_in_audit_and_notifications_do_not_crash_startup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            audit_path = base / "switch_audit.jsonl"
+            mailbox_path = base / "notifications.jsonl"
+            valid_ev = {
+                "event_id": "sw-A-1",
+                "switch": "A",
+                "previous_state": False,
+                "new_state": True,
+                "actor": "Ananya",
+                "timestamp": "2026-11-30T10:00:00+05:30",
+                "reason": "valid",
+            }
+            audit_path.write_bytes(b"\xff\xfe garbage\n" + (json.dumps(valid_ev) + "\n").encode("utf-8"))
+            mailbox_path.write_bytes(b"\xff\xfe garbage\n")
+
+            desk = server.Desk(log_path=str(base / "log.jsonl"))
+            self.assertTrue(desk.switch_a)
+            self.assertEqual(len(desk.switch_audit.events), 1)
+            self.assertTrue(any("non-UTF-8" in w for w in desk.switch_audit.warnings))
 
 
 if __name__ == "__main__":

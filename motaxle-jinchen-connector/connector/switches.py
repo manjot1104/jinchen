@@ -2,7 +2,9 @@
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
+import tempfile
 import threading
 
 from connector.poc import mask_text
@@ -19,16 +21,39 @@ def _aware_timestamp(clock):
     return dt.isoformat(timespec="seconds")
 
 
+def _atomic_write_text(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 class SwitchAuditStore:
     """Append-only audit trail and role notifications for Switch A and Switch B."""
 
-    def __init__(self, audit_path=None, mailbox_path=None, clock=None):
+    def __init__(self, audit_path=None, mailbox_path=None, delivery_state_path=None, clock=None):
         self.audit_path = Path(audit_path) if audit_path is not None else None
         self.mailbox_path = Path(mailbox_path) if mailbox_path is not None else None
+        if delivery_state_path is not None:
+            self.delivery_state_path = Path(delivery_state_path)
+        elif self.audit_path is not None:
+            self.delivery_state_path = self.audit_path.with_name("switch_delivery.json")
+        else:
+            self.delivery_state_path = None
         self.clock = clock or datetime.now
         self.events = []
         self.notifications = []
         self.pending_notifications = []
+        self.delivered_ids = set()
         self.warnings = []
         self.switch_a = False
         self.switch_b = False
@@ -63,14 +88,37 @@ class SwitchAuditStore:
             "message": msg,
         }
 
+    def _save_delivery_state(self):
+        if self.delivery_state_path is None:
+            return
+        payload = {"delivered_ids": sorted(self.delivered_ids)}
+        with _FILE_LOCK:
+            _atomic_write_text(self.delivery_state_path, json.dumps(payload, indent=2) + "\n")
+
     def _load(self):
+        if self.delivery_state_path is not None and self.delivery_state_path.exists():
+            try:
+                raw_state = json.loads(self.delivery_state_path.read_text(encoding="utf-8"))
+                if not isinstance(raw_state, dict) or not isinstance(raw_state.get("delivered_ids", []), list):
+                    raise ValueError("Delivery state must be a JSON object with delivered_ids list.")
+                self.delivered_ids.update(
+                    str(nid) for nid in raw_state.get("delivered_ids", []) if isinstance(nid, str) and nid
+                )
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._add_warning(f"Switch delivery state read failed: {exc}")
+
         if self.audit_path is not None and self.audit_path.exists():
             try:
-                lines = self.audit_path.read_text(encoding="utf-8").splitlines()
+                raw_lines = self.audit_path.read_bytes().splitlines()
             except OSError as exc:
                 self._add_warning(f"Switch audit read failed: {exc}")
-                lines = []
-            for lineno, line in enumerate(lines, 1):
+                raw_lines = []
+            for lineno, raw_line in enumerate(raw_lines, 1):
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError:
+                    self._add_warning(f"Skipped non-UTF-8 switch audit line {lineno}.")
+                    continue
                 if not line.strip():
                     continue
                 try:
@@ -110,14 +158,18 @@ class SwitchAuditStore:
                 max_seq = max(max_seq, int(parts[1]))
         self._next_seq = max(max_seq + 1, len(self.events) + 1)
 
-        delivered_ids = set()
         if self.mailbox_path is not None and self.mailbox_path.exists():
             try:
-                lines = self.mailbox_path.read_text(encoding="utf-8").splitlines()
+                raw_lines = self.mailbox_path.read_bytes().splitlines()
             except OSError as exc:
                 self._add_warning(f"Switch notification read failed: {exc}")
-                lines = []
-            for lineno, line in enumerate(lines, 1):
+                raw_lines = []
+            for lineno, raw_line in enumerate(raw_lines, 1):
+                try:
+                    line = raw_line.decode("utf-8")
+                except UnicodeDecodeError:
+                    self._add_warning(f"Skipped non-UTF-8 notification line {lineno}.")
+                    continue
                 if not line.strip():
                     continue
                 try:
@@ -130,17 +182,17 @@ class SwitchAuditStore:
                     continue
                 nid = notice.get("notification_id")
                 if nid:
-                    delivered_ids.add(nid)
+                    self.delivered_ids.add(nid)
                 if notice.get("type") == "switch_toggle":
                     self.notifications.append(notice)
 
-        # Rebuild any missing per-recipient notifications from persisted audit events.
+        # Rebuild only genuinely undelivered per-recipient notifications from persisted audit events.
         queued_ids = set()
         for event in self.events:
             for recipient in SWITCH_RECIPIENTS:
                 notice = self._build_notice(event, recipient)
                 nid = notice["notification_id"]
-                if nid not in delivered_ids and nid not in queued_ids:
+                if nid not in self.delivered_ids and nid not in queued_ids:
                     self.pending_notifications.append(notice)
                     queued_ids.add(nid)
 
@@ -161,14 +213,11 @@ class SwitchAuditStore:
         """Retry delivering any pending switch notifications that failed earlier."""
         if not self.pending_notifications:
             return 0
-        delivered_ids = {
-            n.get("notification_id") for n in self.notifications if n.get("notification_id")
-        }
         delivered = 0
         remaining = []
         for idx, notice in enumerate(self.pending_notifications):
             nid = notice.get("notification_id")
-            if nid and nid in delivered_ids:
+            if nid and nid in self.delivered_ids:
                 continue
             try:
                 self._append_jsonl(self.mailbox_path, notice)
@@ -179,8 +228,13 @@ class SwitchAuditStore:
             else:
                 self.notifications.append(notice)
                 if nid:
-                    delivered_ids.add(nid)
+                    self.delivered_ids.add(nid)
                 delivered += 1
+        if delivered:
+            try:
+                self._save_delivery_state()
+            except OSError as exc:
+                self._add_warning(f"Switch delivery state save failed: {exc}")
         self.pending_notifications = remaining
         if not remaining:
             self.warnings = [
