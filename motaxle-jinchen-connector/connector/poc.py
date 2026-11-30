@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
@@ -144,6 +145,31 @@ RECEIVED_FIELDS = ("item", "qty", "uom", "batch", "serial", "operation",
 # A key holding any of these words is never stored in the log.
 SECRET_WORDS = ("password", "token", "secret", "api_key", "apikey")
 MASK = "***"
+_SECRET_KEY_PATTERN = (
+    r"(?:[A-Za-z0-9_]*_)?(?:"
+    + "|".join(re.escape(w) for w in SECRET_WORDS)
+    + r"|passwd|pwd|authorization|credential|credentials|private_key)"
+)
+_SECRET_TEXT_PATTERN = re.compile(
+    rf"""(?i)(?P<prefix>["']?\b{_SECRET_KEY_PATTERN}\b["']?\s*[:=]\s*)(?P<value>(?:Bearer|Basic|Token)\s+[^\s,;}}\]]+|"[^"]*"|'[^']*'|[^\s,;}}\]]+)"""
+)
+
+
+def _replace_secret_match(match):
+    prefix = match.group("prefix")
+    val = match.group("value")
+    if val.startswith('"') and val.endswith('"'):
+        return f'{prefix}"{MASK}"'
+    if val.startswith("'") and val.endswith("'"):
+        return f"{prefix}'{MASK}'"
+    return f"{prefix}{MASK}"
+
+
+def mask_text(value):
+    """Scrub secret-looking values from dicts, lists, or inline key=value / JSON strings."""
+    scrubbed = _scrub(value)
+    text = str(scrubbed if scrubbed is not None else "")
+    return _SECRET_TEXT_PATTERN.sub(_replace_secret_match, text)
 
 
 def _scrub(value):

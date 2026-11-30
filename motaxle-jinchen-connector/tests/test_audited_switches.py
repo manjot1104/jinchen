@@ -1,7 +1,7 @@
 """Regression and acceptance tests for Audited Stop Switches (Switch A & Switch B)."""
 
-from datetime import datetime, timezone, timedelta
-import http.client
+from datetime import datetime
+import io
 import json
 import tempfile
 import threading
@@ -10,8 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from connector import exceptions as exception_view
-from connector.inbox import read_all
-from connector.poc import Connector, RAW, WIP
+from connector.poc import RAW, WIP, mask_text
 from connector.switches import SWITCH_RECIPIENTS, SwitchAuditStore
 import server
 
@@ -68,6 +67,25 @@ def _disposition_msg(ref):
     }
 
 
+def _post_json(path, payload_dict=None, headers=None):
+    raw = b"" if payload_dict is None else json.dumps(payload_dict).encode("utf-8")
+    out = io.BytesIO()
+    handler = server.Handler.__new__(server.Handler)
+    handler.path = path
+    handler.rfile = io.BytesIO(raw)
+    handler.wfile = out
+    hdrs = {"Content-Length": str(len(raw))}
+    if headers:
+        hdrs.update(headers)
+    handler.headers = hdrs
+    statuses = []
+    handler.send_response = lambda code: statuses.append(code)
+    handler.send_header = lambda k, v: None
+    handler.end_headers = lambda: None
+    handler.do_POST()
+    return statuses[0], json.loads(out.getvalue().decode("utf-8"))
+
+
 class AuditedStopSwitchesTests(unittest.TestCase):
     def test_switch_a_blocks_all_four_stock_operations_and_never_auto_flushes(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -111,108 +129,276 @@ class AuditedStopSwitchesTests(unittest.TestCase):
             self.assertEqual(allowed["status"], "Sent")
             self.assertTrue(desk.released)
 
-    def test_anonymous_toggles_rejected_and_every_toggle_audited_with_timezone_and_recipients(self):
-        with tempfile.TemporaryDirectory() as temp:
-            desk = server.Desk(log_path=str(Path(temp) / "log.jsonl"), require_actor=True)
-            for bad_actor in (None, "", "   "):
-                with self.assertRaises(ValueError):
-                    desk.set_switch("A", True, actor=bad_actor)
-            self.assertFalse(desk.switch_a)
-            self.assertEqual(desk.switch_audit.events, [])
-
-            desk.set_switch("A", True, actor="Ananya", reason="token=secret123 bad mapping")
-            desk.set_switch("A", False, actor="Manjot", reason="verified")
-
-            events = desk.switch_audit.events
-            self.assertEqual(len(events), 2)
-            self.assertEqual(events[0]["switch"], "A")
-            self.assertEqual(events[0]["previous_state"], False)
-            self.assertEqual(events[0]["new_state"], True)
-            self.assertEqual(events[0]["actor"], "Ananya")
-            self.assertIn("token=***", events[0]["reason"])
-            self.assertNotIn("secret123", events[0]["reason"])
-            # Timezone-aware ISO-8601 timestamp
-            parsed_ts = datetime.fromisoformat(events[0]["timestamp"])
-            self.assertIsNotNone(parsed_ts.tzinfo)
-
-            # Both ON and OFF toggles notify all 3 recipients (2 toggles * 3 = 6 notices)
-            notices = desk.switch_audit.notifications
-            self.assertEqual(len(notices), 6)
-            self.assertEqual({n["recipient"] for n in notices[:3]}, set(SWITCH_RECIPIENTS))
-            self.assertEqual({n["recipient"] for n in notices[3:]}, set(SWITCH_RECIPIENTS))
-
-    def test_persistence_across_restart_and_audit_or_notification_failure_safety(self):
+    # Finding 1: Reset must refuse when Switch A or B is ON and preserve audit history.
+    def test_reset_refused_while_switch_a_or_b_is_on_and_preserves_audit_history(self):
         with tempfile.TemporaryDirectory() as temp:
             log_path = Path(temp) / "log.jsonl"
-            desk1 = server.Desk(log_path=str(log_path))
-            desk1.set_switch("A", True, actor="Ananya", reason="hold")
+            audit_path = Path(temp) / "switch_audit.jsonl"
+            mailbox_path = Path(temp) / "notifications.jsonl"
 
-            # Restart restores switch state, audit history, and notifications
-            desk2 = server.Desk(log_path=str(log_path))
-            self.assertTrue(desk2.switch_a)
-            self.assertEqual(len(desk2.switch_audit.events), 1)
-            self.assertEqual(len(desk2.switch_audit.notifications), 3)
-            self.assertEqual(desk2.payload()["switch_last_changed"]["A"]["actor"], "Ananya")
-
-            # Failed audit write must NOT flip the switch
-            with mock.patch.object(desk2.switch_audit, "_append_jsonl", side_effect=OSError("disk full")):
-                with self.assertRaises(OSError):
-                    desk2.set_switch("A", False, actor="Ananya")
-            self.assertTrue(desk2.switch_a)
-            self.assertEqual(len(desk2.switch_audit.events), 1)
-
-            # Failed notification write surfaces warning and recovers on flush
-            real_append = desk2.switch_audit._append_jsonl
-            def fail_mailbox(path, record):
-                if Path(path).name == "switch_notifications.jsonl":
-                    raise OSError("mailbox locked")
-                return real_append(path, record)
-
-            with mock.patch.object(desk2.switch_audit, "_append_jsonl", side_effect=fail_mailbox):
-                desk2.set_switch("B", True, actor="Manjot", reason="test")
-            self.assertTrue(desk2.switch_b)
-            self.assertIn("mailbox locked", desk2.payload()["switch_notifications_warning"])
-
-            delivered = desk2.switch_audit.flush_pending_notifications()
-            self.assertEqual(delivered, 3)
-            self.assertEqual(desk2.payload()["switch_notifications_warning"], "")
-
-    def test_http_api_switch_requires_actor_and_updates_backend_state(self):
-        import io
-        with tempfile.TemporaryDirectory() as temp:
             old_desk = server.DESK
-            server.DESK = server.Desk(log_path=str(Path(temp) / "log.jsonl"), require_actor=True)
+            server.DESK = server.Desk(log_path=str(log_path))
             try:
-                def call_switch(payload_dict, headers=None):
-                    raw = json.dumps(payload_dict).encode("utf-8")
-                    out = io.BytesIO()
-                    handler = server.Handler.__new__(server.Handler)
-                    handler.path = "/api/switch"
-                    handler.rfile = io.BytesIO(raw)
-                    handler.wfile = out
-                    hdrs = {"Content-Length": str(len(raw))}
-                    if headers:
-                        hdrs.update(headers)
-                    handler.headers = hdrs
-                    statuses = []
-                    handler.send_response = lambda code: statuses.append(code)
-                    handler.send_header = lambda k, v: None
-                    handler.end_headers = lambda: None
-                    handler.do_POST()
-                    return statuses[0], json.loads(out.getvalue().decode("utf-8"))
+                server.DESK.set_switch("A", True, actor="Ananya", reason="Hold stock")
+                status_a, body_a = _post_json("/api/reset")
+                self.assertEqual(status_a, 409)
+                self.assertIn("Switch A or Switch B is on", body_a["error"])
+                self.assertTrue(server.DESK.switch_a)
+                self.assertEqual(len(server.DESK.switch_audit.events), 1)
+                self.assertTrue(audit_path.exists())
+                self.assertTrue(mailbox_path.exists())
 
-                status1, body1 = call_switch({"name": "A", "on": True})
-                self.assertEqual(status1, 403)
-                self.assertIn("error", body1)
+                server.DESK.set_switch("A", False, actor="Ananya", reason="Clear A")
+                server.DESK.set_switch("B", True, actor="Manjot", reason="Hold release")
+                status_b, body_b = _post_json("/api/reset")
+                self.assertEqual(status_b, 409)
+                self.assertTrue(server.DESK.switch_b)
+                self.assertEqual(len(server.DESK.switch_audit.events), 3)
+
+                # Turn B off with an explicit actor, then reset succeeds while preserving audit/notifications.
+                server.DESK.set_switch("B", False, actor="Manjot", reason="Clear B")
+                status_ok, _ = _post_json("/api/reset")
+                self.assertEqual(status_ok, 200)
                 self.assertFalse(server.DESK.switch_a)
-
-                status2, body2 = call_switch({"name": "A", "on": True, "actor": "Ananya", "reason": "E-WH check"})
-                self.assertEqual(status2, 200)
-                self.assertTrue(body2["switch_a"])
-                self.assertEqual(body2["switch_last_changed"]["A"]["actor"], "Ananya")
+                self.assertFalse(server.DESK.switch_b)
+                self.assertEqual(len(server.DESK.switch_audit.events), 4)
+                self.assertEqual(len(server.DESK.switch_audit.notifications), 12)
+                self.assertEqual(len(audit_path.read_text(encoding="utf-8").splitlines()), 4)
             finally:
                 server.DESK = old_desk
 
+    # Finding 2 & 3: No default anonymous actor; UI preserves operator input and surfaces failures.
+    def test_anonymous_toggles_rejected_and_ui_has_no_default_operator_and_shows_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old_desk = server.DESK
+            server.DESK = server.Desk(log_path=str(Path(temp) / "log.jsonl"))
+            try:
+                for bad_actor in (None, "", "   ", "\t\n"):
+                    with self.assertRaises(ValueError):
+                        server.DESK.set_switch("A", True, actor=bad_actor)
+                self.assertFalse(server.DESK.switch_a)
+                self.assertEqual(server.DESK.switch_audit.events, [])
+
+                status_empty, body_empty = _post_json("/api/switch", {"name": "A", "on": True, "actor": ""})
+                self.assertEqual(status_empty, 403)
+                self.assertIn("error", body_empty)
+
+                status_ws, body_ws = _post_json("/api/switch", {"name": "A", "on": True, "actor": "   "})
+                self.assertEqual(status_ws, 403)
+                self.assertIn("error", body_ws)
+
+                # Audit persistence failure returns HTTP 500
+                with mock.patch.object(server.DESK.switch_audit, "_append_jsonl", side_effect=OSError("disk full")):
+                    status_err, body_err = _post_json(
+                        "/api/switch",
+                        {"name": "A", "on": True, "actor": "Ananya"},
+                    )
+                self.assertEqual(status_err, 500)
+                self.assertIn("disk full", body_err["error"])
+                self.assertFalse(server.DESK.switch_a)
+
+                # Real actor succeeds and is recorded accurately
+                status_ok, body_ok = _post_json(
+                    "/api/switch",
+                    {"name": "A", "on": True, "actor": "Ananya", "reason": "E-WH check"},
+                )
+                self.assertEqual(status_ok, 200)
+                self.assertTrue(body_ok["switch_a"])
+                self.assertEqual(body_ok["switch_last_changed"]["A"]["actor"], "Ananya")
+
+                # UI checks: no desk-operator default, placeholder present, draft preserved, errors surfaced
+                self.assertNotIn("desk-operator", server.PAGE)
+                self.assertIn('placeholder="Enter your name"', server.PAGE)
+                self.assertIn("switchActorDraft", server.PAGE)
+                self.assertIn("Network error while toggling switch", server.PAGE)
+                self.assertIn("Switch toggle failed (HTTP", server.PAGE)
+            finally:
+                server.DESK = old_desk
+
+    # Finding 4 & 9: Pending notification persistence, partial-recipient recovery, /api/state flush, no duplicates.
+    def test_pending_notifications_persist_and_recover_across_restart_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            log_path = Path(temp) / "log.jsonl"
+            mailbox_path = Path(temp) / "notifications.jsonl"
+
+            desk1 = server.Desk(log_path=str(log_path))
+            real_append = desk1.switch_audit._append_jsonl
+
+            def fail_mailbox(path, record):
+                if Path(path).name == "notifications.jsonl":
+                    raise OSError("mailbox locked")
+                return real_append(path, record)
+
+            with mock.patch.object(desk1.switch_audit, "_append_jsonl", side_effect=fail_mailbox):
+                desk1.set_switch("A", True, actor="Ananya", reason="hold")
+                self.assertTrue(desk1.switch_a)
+                self.assertIn("mailbox locked", desk1.payload()["switch_notifications_warning"])
+
+            # Restart recovers and delivers all 3 missing notifications automatically
+            desk2 = server.Desk(log_path=str(log_path))
+            self.assertEqual(len(desk2.switch_audit.notifications), 3)
+            self.assertEqual(desk2.switch_audit.pending_notifications, [])
+            self.assertEqual(desk2.payload()["switch_notifications_warning"], "")
+
+            # Simulate partial delivery (1 of 3 recipients delivered for a 2nd event) + existing PR #23 notice
+            desk2.set_switch("A", False, actor="Manjot", reason="resume")
+            lines = mailbox_path.read_text(encoding="utf-8").splitlines()
+            # Keep first 3 (event 1) + only first notice of event 2, plus a PR #23 notification
+            pr23_notice = json.dumps({"notification_id": "e_amend|x|Planner", "type": "e_amend", "recipient": "Planner"})
+            mailbox_path.write_text("\n".join(lines[:4] + [pr23_notice]) + "\n", encoding="utf-8")
+
+            desk3 = server.Desk(log_path=str(log_path))
+            self.assertEqual(len(desk3.switch_audit.notifications), 6)
+            ids = [n["notification_id"] for n in desk3.switch_audit.notifications]
+            self.assertEqual(len(ids), len(set(ids)))
+
+            # Repeated restart creates 0 duplicates
+            desk4 = server.Desk(log_path=str(log_path))
+            self.assertEqual(len(desk4.switch_audit.notifications), 6)
+
+    # Finding 5: Malformed JSON lines in audit/notification files must not crash startup or rewrite files.
+    def test_malformed_audit_and_notification_lines_do_not_crash_startup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            audit_path = base / "switch_audit.jsonl"
+            mailbox_path = base / "notifications.jsonl"
+
+            valid_ev1 = {
+                "event_id": "sw-A-1",
+                "switch": "A",
+                "previous_state": False,
+                "new_state": True,
+                "actor": "Ananya",
+                "timestamp": "2026-11-30T10:00:00+05:30",
+                "reason": "first",
+            }
+            valid_ev2 = {
+                "event_id": "sw-B-2",
+                "switch": "B",
+                "previous_state": False,
+                "new_state": True,
+                "actor": "Manjot",
+                "timestamp": "2026-11-30T10:05:00+05:30",
+                "reason": "second",
+            }
+            raw_audit = "\n".join([
+                json.dumps(valid_ev1),
+                '{"event_id": "sw-A-99", "switch": "A"',  # truncated JSON
+                "not-json-at-all",
+                json.dumps(["array", "not", "dict"]),
+                json.dumps("plain-string"),
+                json.dumps({"switch": "A", "new_state": False}),  # missing event_id
+                json.dumps(valid_ev2),
+            ]) + "\n"
+            audit_path.write_text(raw_audit, encoding="utf-8")
+            mailbox_path.write_text('{"broken": \n["not-a-dict"]\n', encoding="utf-8")
+
+            desk = server.Desk(log_path=str(base / "log.jsonl"))
+            self.assertTrue(desk.switch_a)
+            self.assertTrue(desk.switch_b)
+            self.assertEqual(len(desk.switch_audit.events), 2)
+            self.assertTrue(desk.payload()["switch_notifications_warning"])
+            # Original append-only audit file is untouched
+            self.assertEqual(audit_path.read_text(encoding="utf-8"), raw_audit)
+
+    # Finding 6: Same-state toggles must not create audit events or notifications.
+    def test_same_state_toggle_creates_no_audit_event_and_returns_409(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old_desk = server.DESK
+            server.DESK = server.Desk(log_path=str(Path(temp) / "log.jsonl"))
+            try:
+                # OFF -> OFF
+                s_off, b_off = _post_json("/api/switch", {"name": "A", "on": False, "actor": "Ananya"})
+                self.assertEqual(s_off, 409)
+                self.assertIn("already off", b_off["error"])
+                self.assertEqual(len(server.DESK.switch_audit.events), 0)
+
+                # Concurrent ON -> ON double-click / two-tab requests produce exactly 1 event
+                results = []
+                def toggle_worker():
+                    results.append(server.DESK.set_switch("A", True, actor="Ananya", reason="double-click"))
+
+                threads = [threading.Thread(target=toggle_worker) for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+
+                self.assertEqual(results.count(True), 1)
+                self.assertEqual(results.count(False), 3)
+                self.assertEqual(len(server.DESK.switch_audit.events), 1)
+                self.assertEqual(len(server.DESK.switch_audit.notifications), 3)
+
+                s_on, b_on = _post_json("/api/switch", {"name": "A", "on": True, "actor": "Ananya"})
+                self.assertEqual(s_on, 409)
+                self.assertIn("already on", b_on["error"])
+                self.assertEqual(len(server.DESK.switch_audit.events), 1)
+            finally:
+                server.DESK = old_desk
+
+    # Finding 7: Secret masking covers underscore keys, JSON keys, quoted spaces, Bearer tokens.
+    def test_secret_masking_covers_all_common_forms(self):
+        samples = [
+            ("erp_token=abc123", "abc123"),
+            ("auth_token: abc", "abc"),
+            ('{"password": "hunter2"}', "hunter2"),
+            ('password="a b"', "a b"),
+            ("Authorization: Bearer xyz987", "xyz987"),
+        ]
+        for raw, secret in samples:
+            masked = mask_text(raw)
+            self.assertNotIn(secret, masked, raw)
+            self.assertIn("***", masked, raw)
+
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            desk = server.Desk(log_path=str(base / "log.jsonl"))
+            desk.set_switch(
+                "A",
+                True,
+                actor='Ananya erp_token=abc123',
+                reason='auth_token: abc {"password": "hunter2"} password="a b"',
+            )
+            audit_text = (base / "switch_audit.jsonl").read_text(encoding="utf-8")
+            mailbox_text = (base / "notifications.jsonl").read_text(encoding="utf-8")
+            for secret in ("abc123", "hunter2", "a b"):
+                self.assertNotIn(secret, audit_text)
+                self.assertNotIn(secret, mailbox_text)
+                self.assertNotIn(secret, json.dumps(desk.payload()))
+
+    # Finding 8: Switch A must block Support replay for all stock-posting kinds.
+    def test_switch_a_blocks_replay_for_all_stock_kinds_until_turned_off(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old_desk = server.DESK
+            server.DESK = server.Desk(log_path=str(Path(temp) / "log.jsonl"))
+            try:
+                # Create failed rows for issue, receipt, return, disposition
+                server.DESK.apply("bad-issue", _issue_msg("J-1", from_wh="Wrong Store"))
+                server.DESK.apply("bad-receipt", {**_receipt_msg("C-1"), "batch": ""})
+                server.DESK.apply("bad-return", {**_return_msg("R-1"), "uom": "Nos"})
+                server.DESK.apply("bad-disp", {**_disposition_msg("D-1"), "reason": ""})
+                self.assertEqual(len(server.DESK.connector.ledger.entries), 0)
+
+                server.DESK.set_switch("A", True, actor="Ananya", reason="Block replays")
+                for row_idx in range(4):
+                    status_code, body = _post_json("/api/replay", {"row": row_idx, "role": "Support"})
+                    self.assertEqual(status_code, 403)
+                    self.assertIn("Switch A is on", body["result"]["message"])
+                self.assertEqual(len(server.DESK.connector.ledger.entries), 0)
+                self.assertEqual(len(exception_view.exception_list(server.DESK.connector)), 4)
+
+                # Turn Switch A off; permitted replay on a valid row succeeds
+                server.DESK.apply("hold", {"kind": "hold", "id": "H-1", "work_order": "WO-2401"})
+                server.DESK.apply("valid-while-held", _issue_msg("J-OK"))
+                server.DESK.apply("resume", {"kind": "resume", "id": "RS-1", "work_order": "WO-2401"})
+                server.DESK.set_switch("A", False, actor="Ananya", reason="Allow replay")
+                replayed = server.DESK.replay(5, "Support")
+                self.assertEqual(replayed["status"], "Posted")
+                self.assertEqual(len(server.DESK.connector.ledger.entries), 1)
+            finally:
+                server.DESK = old_desk
+
+    # Finding 10: Acceptance scenario without mutating historical log payloads.
     def test_ewh_failure_and_selective_replay_acceptance_scenario(self):
         with tempfile.TemporaryDirectory() as temp:
             desk = server.Desk(log_path=str(Path(temp) / "log.jsonl"))
@@ -231,30 +417,35 @@ class AuditedStopSwitchesTests(unittest.TestCase):
             self.assertEqual(len(desk.connector.ledger.entries), 0)
             self.assertEqual(len(desk.connector.log), 11)
 
-            # 3. Fix warehouse mapping on the 5 explicitly selected rows and disengage Switch A for manual replay
-            selected_indices = [0, 2, 4, 6, 8]
-            for idx in selected_indices:
-                desk.connector.log[idx].payload["from_warehouse"] = RAW
+            # 3. Replay while Switch A is still ON must remain blocked with 0 stock entries
+            blocked_replay = desk.replay(0, "Support")
+            self.assertEqual(blocked_replay["status"], "Refused")
+            self.assertEqual(len(desk.connector.ledger.entries), 0)
 
-            # Disengage Switch A first: must create 0 automatic stock entries
+            # 4. Disengage Switch A first: must create 0 automatic stock entries
             desk.set_switch("A", False, actor="Ananya", reason="Warehouse mapping fixed")
             self.assertEqual(len(desk.connector.ledger.entries), 0)
 
-            # 4. Selectively replay only those 5 selected rows
-            for idx in selected_indices:
-                replayed = desk.replay(idx, "Support")
-                self.assertEqual(replayed["status"], "Posted")
-                self.assertTrue(replayed["document"].startswith("STE-"))
+            # 5. Resend corrected messages for only the 5 explicitly selected orders
+            selected_refs = ("J-WH-1", "J-WH-3", "J-WH-5", "J-WH-7", "J-WH-9")
+            for ref in selected_refs:
+                posted = desk.apply(f"fix-{ref}", _issue_msg(ref, from_wh=RAW))
+                self.assertEqual(posted["status"], "Posted")
+                self.assertTrue(posted["document"].startswith("STE-"))
 
-            # 5. Exactly 5 stock entries created, 6 rows remain unposted
+            # Original failed E-WH payloads remain immutable
+            for idx in (0, 2, 4, 6, 8):
+                self.assertEqual(desk.connector.log[idx].payload["from_warehouse"], "Wrong Store")
+
+            # 6. Exactly 5 stock entries created, 5 unselected E-WH + 1 Queued remain unposted
             self.assertEqual(len(desk.connector.ledger.entries), 5)
             posted_refs = {e.ref for e in desk.connector.ledger.entries}
-            self.assertEqual(posted_refs, {"J-WH-1", "J-WH-3", "J-WH-5", "J-WH-7", "J-WH-9"})
-            self.assertEqual(len(exception_view.exception_list(desk.connector)), 5)  # 5 unselected E-WH rows
-            self.assertEqual(desk.connector.log[10].status, "Queued")  # 11th queued row still unposted
+            self.assertEqual(posted_refs, set(selected_refs))
+            self.assertEqual(len(exception_view.exception_list(desk.connector)), 5)
+            self.assertEqual(desk.connector.log[10].status, "Queued")
 
-            # Repeated replay of an already-posted row creates 0 duplicate entries
-            dup = desk.replay(0, "Support")
+            # Repeated resend of an already-posted row creates 0 duplicate entries
+            dup = desk.apply("dup-1", _issue_msg("J-WH-1", from_wh=RAW))
             self.assertEqual(dup["code"], "E-DUP")
             self.assertEqual(len(desk.connector.ledger.entries), 5)
 

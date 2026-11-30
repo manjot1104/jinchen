@@ -37,8 +37,10 @@ If the desk does not start:
 
 ### Switch audit and notifications
 
-- Every ON/OFF toggle of Switch A or Switch B requires an authenticated `actor` (anonymous toggles are rejected) and appends an audit record to `inbox/switch_audit.jsonl` with `event_id`, `switch` (`A`/`B`), `previous_state`, `new_state`, `actor`, timezone-aware `timestamp`, and scrubbed `reason`. A failed audit write prevents the switch state from changing.
-- Every successful toggle (both ON and OFF) notifies `Support`, `ERPNext Lead`, and `Tech Lead` in `inbox/switch_notifications.jsonl`. Delivery failures are surfaced on the Desk via `switch_notifications_warning` and retried without losing events.
+- Every ON/OFF toggle of Switch A or Switch B requires an authenticated `actor` (anonymous toggles are rejected) and appends an audit record to `inbox/switch_audit.jsonl` with `event_id`, `switch` (`A`/`B`), `previous_state`, `new_state`, `actor`, timezone-aware `timestamp`, and scrubbed `reason`. A failed audit write prevents the switch state from changing, and same-state toggles are ignored without creating duplicate audit events.
+- Every successful toggle (both ON and OFF) notifies `Support`, `ERPNext Lead`, and `Tech Lead` in `inbox/notifications.jsonl`. Delivery failures are surfaced on the Desk via `switch_notifications_warning` and retried automatically on startup or `/api/state`.
+- Resetting the job is refused while Switch A or Switch B is ON, and append-only switch audit/notification files are preserved across resets.
+- While Switch A is ON, Support replay for stock-posting rows is also blocked without posting stock.
 
 ### E-WH selective replay acceptance flow
 
