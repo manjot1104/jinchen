@@ -191,28 +191,45 @@ class RetryIntegrationTests(unittest.TestCase):
             return Result("Technical Failed", "E-TIMEOUT", "", "Response timed out.")
 
         first = connector.process(_issue_msg(), transport=transport_posted_then_timeout)
-        self.assertEqual(first.status, "Dead")
-        calls_after_first = remote_posts["n"]
+        self.assertEqual((first.status, first.code), ("Posted", "E-DUP"))
+        self.assertEqual(remote_posts["n"], 1)
+        self.assertEqual(len(connector.ledger.entries), 1)
         # Re-sending the same message hits the repeat rule (E-DUP) before calling transport again.
         second = connector.process(_issue_msg(), transport=transport_posted_then_timeout)
-        self.assertEqual(second.status, "Posted")
-        self.assertEqual(second.code, "E-DUP")
-        self.assertEqual(remote_posts["n"], calls_after_first)
+        self.assertEqual((second.status, second.code), ("Posted", "E-DUP"))
+        self.assertEqual(remote_posts["n"], 1)
         self.assertEqual(len(connector.ledger.entries), 1)
 
-    def test_09_terminal_rows_are_not_resent_on_repeated_process_calls(self):
+    def test_09_e_auth_and_business_resends_allowed_while_dead_requires_support_replay(self):
         connector, sleeps, _ = self._make_connector()
         calls = {"n": 0}
 
-        def auth_fail(_m):
+        def auth_then_ok(_m):
             calls["n"] += 1
-            return Result("Technical Failed", "E-AUTH", "", "Bad credentials.")
+            if calls["n"] == 1:
+                return Result("Technical Failed", "E-AUTH", "", "Bad credentials.")
+            return Result("Posted", "", "STE-FIXED", "Posted after credential fix.")
 
-        connector.process(_issue_msg(), transport=auth_fail)
-        second = connector.process(_issue_msg(), transport=auth_fail)
-        self.assertEqual(calls["n"], 1)
+        first = connector.process(_issue_msg(ref="J-AUTH"), transport=auth_then_ok)
+        self.assertEqual((first.status, first.code), ("Technical Failed", "E-AUTH"))
+        second = connector.process(_issue_msg(ref="J-AUTH"), transport=auth_then_ok)
+        self.assertEqual((second.status, second.code), ("Posted", ""))
+        self.assertEqual(calls["n"], 2)
         self.assertEqual(sleeps, [])
-        self.assertEqual(second.status, "Technical Failed")
+
+        # Dead row requires Support replay; non-replay resend stays Dead without calling transport.
+        dead_calls = {"n": 0}
+        def always_timeout(_m):
+            dead_calls["n"] += 1
+            raise TimeoutError("timed out")
+        connector.process(_issue_msg(ref="J-DEAD-GUARD"), transport=always_timeout)
+        before = dead_calls["n"]
+        resend = connector.process(_issue_msg(ref="J-DEAD-GUARD"), transport=always_timeout)
+        self.assertEqual(resend.status, "Dead")
+        self.assertEqual(dead_calls["n"], before)
+        replayed = exception_view.replay(connector, len(connector.log) - 1, "Support")
+        self.assertEqual(replayed["status"], "Posted")
+        self.assertTrue(replayed["document"].startswith("STE-"))
 
     def test_10_timestamps_match_connector_clock_seconds_format_and_append_only_log(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -273,6 +290,8 @@ class RetryIntegrationTests(unittest.TestCase):
             ({"initial_delay_seconds": True}, "initial_delay_seconds"),
             ({"initial_delay_seconds": "1"}, "initial_delay_seconds"),
             ({"backoff_multiplier": 1.0}, "backoff_multiplier"),
+            ({"backoff_multiplier": 11.0}, "backoff_multiplier"),
+            ({"backoff_multiplier": 1e200}, "backoff_multiplier"),
             ({"backoff_multiplier": float("nan")}, "backoff_multiplier"),
             ({"backoff_multiplier": float("inf")}, "backoff_multiplier"),
             ({"backoff_multiplier": True}, "backoff_multiplier"),
@@ -285,6 +304,60 @@ class RetryIntegrationTests(unittest.TestCase):
                     with self.assertRaises(ConfigError) as caught:
                         load_config(path)
                     self.assertIn(expected_field, str(caught.exception))
+
+    def test_13_real_handler_fault_modes_timeout_before_and_after_post(self):
+        # Timeout before post retries without transport and ends Dead with 0 stock entries
+        c1, sleeps1, _ = self._make_connector(retry_config={"max_retries": 2})
+        c1.fault_mode = "timeout_before_post"
+        res1 = c1.process(_issue_msg(ref="J-FAULT-BEFORE"))
+        self.assertEqual((res1.status, res1.code), ("Dead", "E-TIMEOUT"))
+        self.assertEqual(len(sleeps1), 2)
+        self.assertEqual(len(c1.ledger.entries), 0)
+        self.assertEqual(exception_view.health(c1)["dead"], 1)
+
+        # Timeout after post (lost reply) posts once, detects ledger entry on retry, finishes Posted E-DUP
+        c2, sleeps2, _ = self._make_connector(retry_config={"max_retries": 2})
+        c2.fault_mode = "timeout_after_post"
+        res2 = c2.process(_issue_msg(ref="J-FAULT-AFTER"))
+        self.assertEqual((res2.status, res2.code), ("Posted", "E-DUP"))
+        self.assertEqual(len(c2.ledger.entries), 1)
+        self.assertEqual(exception_view.health(c2)["dead"], 0)
+
+    def test_14_next_retry_delay_never_overflows_on_large_multiplier(self):
+        from connector.retry import next_retry_delay
+
+        delay = next_retry_delay({"initial_delay_seconds": 1.0, "backoff_multiplier": 1e200}, 10)
+        self.assertEqual(delay, 300.0)
+
+    def test_15_urlerror_oserror_and_non_transient_exception_classification(self):
+        import socket
+        import urllib.error
+
+        # URLError(socket.timeout) and OSError are retried with E-TIMEOUT
+        for exc in (urllib.error.URLError(socket.timeout("timed out")), OSError("Network unreachable")):
+            c, sleeps, _ = self._make_connector(retry_config={"max_retries": 1})
+            res = c.process(_issue_msg(ref=f"J-{type(exc).__name__}"), transport=lambda _m, e=exc: (_ for _ in ()).throw(e))
+            self.assertEqual((res.status, res.code), ("Dead", "E-TIMEOUT"))
+            self.assertEqual(len(sleeps), 1)
+
+        # Non-transient exception is not retried and still gets a non-blank catalogue code
+        c2, sleeps2, _ = self._make_connector(retry_config={"max_retries": 2})
+        res2 = c2.process(_issue_msg(ref="J-VALERR"), transport=lambda _m: (_ for _ in ()).throw(ValueError("bad")))
+        self.assertEqual(res2.status, "Technical Failed")
+        self.assertTrue(res2.code)
+        self.assertEqual(sleeps2, [])
+
+    def test_16_business_rejected_status_takes_precedence_over_timeout_code(self):
+        from connector.retry import classify_failure
+
+        self.assertEqual(classify_failure(status="Business Rejected", code="E-TIMEOUT"), "business")
+        c, sleeps, _ = self._make_connector(retry_config={"max_retries": 2})
+        res = c.process(
+            _issue_msg(ref="J-BIZ-TO"),
+            transport=lambda _m: Result("Business Rejected", "E-TIMEOUT", "", "Business rule rejected."),
+        )
+        self.assertEqual(res.status, "Business Rejected")
+        self.assertEqual(sleeps, [])
 
 
 if __name__ == "__main__":

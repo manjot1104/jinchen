@@ -3,8 +3,10 @@
 import http.client
 import math
 import socket
+import ssl
+import urllib.error
 
-from connector.poc import ConfigError
+from connector.errors import ConfigError
 
 DEFAULT_RETRY = {
     "max_retries": 5,
@@ -14,15 +16,21 @@ DEFAULT_RETRY = {
 
 MAX_RETRIES_LIMIT = 10
 MAX_INITIAL_DELAY_SECONDS = 300.0
+MAX_BACKOFF_MULTIPLIER = 10.0
 TIMEOUT_CODE = "E-TIMEOUT"
+AUTH_CODE = "E-AUTH"
 
 TRANSIENT_EXCEPTIONS = (
     ConnectionError,
     TimeoutError,
     socket.timeout,
     http.client.RemoteDisconnected,
+    ssl.SSLError,
+    urllib.error.URLError,
+    OSError,
 )
 
+# Codes defined in docs/message-contract.md that represent business rejections.
 BUSINESS_CODES = frozenset({
     "E-DUP",
     "E-ITEM",
@@ -35,8 +43,26 @@ BUSINESS_CODES = frozenset({
     "E-REASON",
     "E-QC",
     "E-CLOSED",
-    "E-AMEND",
 })
+
+
+def is_transient_exception(exc):
+    """Return True for transient network/timeout exceptions, unwrapping URLError.reason."""
+    if exc is None:
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException):
+            return is_transient_exception(reason)
+        return True
+    return isinstance(exc, TRANSIENT_EXCEPTIONS)
+
+
+def classify_exception(exc):
+    """Classify a raised transport/handler exception as (kind_cls, code, message)."""
+    if is_transient_exception(exc):
+        return "retryable", TIMEOUT_CODE, "Transient connection failure."
+    return "technical", TIMEOUT_CODE, "Transport error."
 
 
 def validate_retry_config(block):
@@ -81,9 +107,10 @@ def validate_retry_config(block):
         or not isinstance(multiplier, (int, float))
         or not math.isfinite(multiplier)
         or multiplier <= 1
+        or multiplier > MAX_BACKOFF_MULTIPLIER
     ):
         raise ConfigError(
-            "config.json retry backoff_multiplier must be a finite number above 1."
+            f"config.json retry backoff_multiplier must be a finite number above 1 and at most {int(MAX_BACKOFF_MULTIPLIER)}."
         )
 
     return {
@@ -95,18 +122,23 @@ def validate_retry_config(block):
 
 def classify_failure(status="", code="", exc=None):
     """Classify a failure as 'retryable', 'auth', 'business', or 'technical'."""
-    if code == "E-AUTH":
+    if status == "Business Rejected":
+        return "business"
+    if code == AUTH_CODE:
         return "auth"
-    if code == "E-TIMEOUT" or (exc is not None and isinstance(exc, TRANSIENT_EXCEPTIONS)):
+    if code == TIMEOUT_CODE or is_transient_exception(exc):
         return "retryable"
-    if status == "Business Rejected" or code in BUSINESS_CODES:
+    if code in BUSINESS_CODES:
         return "business"
     return "technical"
 
 
 def next_retry_delay(retry_config, retry_index):
-    """Compute delay in seconds before retry attempt `retry_index` (0-based)."""
-    delay = retry_config["initial_delay_seconds"] * (
-        retry_config["backoff_multiplier"] ** retry_index
-    )
+    """Compute delay in seconds before retry attempt `retry_index` (0-based) without overflowing."""
+    delay = float(retry_config["initial_delay_seconds"])
+    multiplier = float(retry_config["backoff_multiplier"])
+    for _ in range(max(0, int(retry_index))):
+        if delay >= MAX_INITIAL_DELAY_SECONDS:
+            return MAX_INITIAL_DELAY_SECONDS
+        delay = min(delay * multiplier, MAX_INITIAL_DELAY_SECONDS)
     return min(delay, MAX_INITIAL_DELAY_SECONDS)

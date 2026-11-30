@@ -48,6 +48,8 @@ Replay on the desk: **Send J-100 again**, **Send R-1 again** and **Send C-1 agai
 
 A replayed confirmation gives E-DUP (*Already confirmed. Not stored again.*) and is not stored a second time. It moves no stock.
 
+- **Retry and Dead status (US-027):** Transient `E-TIMEOUT` and network/timeout exceptions are retried up to `max_retries` (default 5) with exponential backoff (`initial_delay_seconds` 1.0, `backoff_multiplier` 2.0, capped at 300 seconds per pause). Each failed intermediate attempt appends a `Technical Failed` (`E-TIMEOUT`) row, and exhausting all retries appends a `Dead` row that appears in **Exceptions** and the **Health** `Dead` count. `Dead` rows are only re-run via Support **Replay**; `E-AUTH` and `Business Rejected` rows are never auto-retried and can be resent once credentials or data are fixed.
+
 ## Hold and cancel
 
 On the Work order screen:

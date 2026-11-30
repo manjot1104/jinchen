@@ -14,6 +14,16 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 
+from connector.errors import ConfigError
+from connector.retry import (
+    AUTH_CODE,
+    TIMEOUT_CODE,
+    classify_exception,
+    classify_failure,
+    next_retry_delay,
+    validate_retry_config,
+)
+
 
 RAW = "Raw Material Store"
 WIP = "Forging WIP"
@@ -43,8 +53,7 @@ DECISION_WAREHOUSE = {
 }
 
 
-class ConfigError(Exception):
-    pass
+# ConfigError is defined in connector.errors and re-exported here for callers.
 
 
 NUMBER_FIELDS = ("qty", "completed", "rejected", "rework", "scrap")
@@ -288,13 +297,13 @@ class Connector:
     """Connector processes Jinchen messages against ERPNext stock.
     Note: not thread-safe; use external synchronization for concurrent calls.
     """
-    def __init__(self, mode="test", live_password="", weight=None, log_path=None, results_dir=None, retry_config=None, sleeper=None):
-        from connector.retry import validate_retry_config
+    def __init__(self, mode="test", live_password="", weight=None, log_path=None, results_dir=None, retry_config=None, sleeper=None, fault_mode=""):
         require_test_mode(mode, live_password)
         self.mode = mode
         self.weight = _validate_connector_weight(weight)
         self.retry_config = validate_retry_config(retry_config)
         self.sleeper = sleeper or time.sleep
+        self.fault_mode = fault_mode or ""
         self.log_path = log_path
         self.ledger_path = Path(log_path).with_name("ledger.jsonl") if log_path else None
         self.counter_path = Path(log_path).with_name(".ste_counter") if log_path else None
@@ -799,67 +808,84 @@ class Connector:
                 return self._done("Business Rejected", "E-OP", "", "Operation is not on the demo route.", ref, work_order, kind, drop_log)
             if op is not None:
                 message["operation"] = op
-            if transport is not None:
-                return self._process_with_transport(
-                    message,
-                    ref,
-                    work_order,
-                    kind,
-                    transport,
-                    drop_log=drop_log,
-                    attempt_id=attempt_id,
-                )
-            return handler(message, drop_log)
+            return self._execute_with_retry(
+                handler,
+                message,
+                ref,
+                work_order,
+                kind,
+                transport=transport,
+                drop_log=drop_log,
+                attempt_id=attempt_id,
+            )
         finally:
             self._attempt_id = ""
             self._message = None
 
-    def _process_with_transport(
+    def _execute_with_retry(
         self,
+        handler,
         message,
         ref,
         work_order,
         kind,
-        transport,
+        transport=None,
         drop_log=False,
         attempt_id="",
     ):
-        from connector.retry import TIMEOUT_CODE, TRANSIENT_EXCEPTIONS, classify_failure, next_retry_delay
-
         key = _repeat_key(ref, work_order, kind, message)
+        # Dead rows require explicit Support replay (replay_of >= 0); E-AUTH and
+        # Business Rejected resends remain allowed once credentials/data are fixed.
         if self._replay_of == -1 and key:
             for old in reversed(self.log):
                 if old.repeat_key == key:
-                    if old.status in ("Dead", "Business Rejected"):
-                        return Result(
-                            old.status,
+                    if old.status == "Dead":
+                        return self._done(
+                            "Dead",
                             old.code,
-                            old.document,
-                            "Already in terminal status; not resent.",
-                        )
-                    if old.status == "Technical Failed" and classify_failure(status=old.status, code=old.code) != "retryable":
-                        return Result(
-                            old.status,
-                            old.code,
-                            old.document,
-                            "Already in terminal status; not resent.",
+                            "",
+                            "Dead row requires Support replay.",
+                            ref,
+                            work_order,
+                            kind,
+                            drop_log=drop_log,
+                            attempt_id=attempt_id,
                         )
                     break
 
         max_retries = self.retry_config["max_retries"]
         for attempt_index in range(max_retries + 1):
             if attempt_index > 0:
+                existing = self.ledger.find(ref, work_order, kind) if ref else None
+                if existing is not None:
+                    return self._done(
+                        "Posted",
+                        "E-DUP",
+                        existing.name,
+                        "Already posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
                 self.sleeper(next_retry_delay(self.retry_config, attempt_index - 1))
+
             try:
-                raw = transport(message)
+                if transport is not None:
+                    raw = transport(message)
+                elif self.fault_mode == "timeout_before_post":
+                    raise TimeoutError("Simulated timeout before posting.")
+                elif self.fault_mode == "auth_error":
+                    raw = Result("Technical Failed", AUTH_CODE, "", "Authentication with Jinchen failed.")
+                elif self.fault_mode == "timeout_after_post":
+                    raw = handler(message, drop_log)
+                    if attempt_index == 0 and raw.status == "Posted":
+                        raise TimeoutError("Simulated lost reply after posting.")
+                else:
+                    return handler(message, drop_log)
             except Exception as exc:
-                code = TIMEOUT_CODE if isinstance(exc, TRANSIENT_EXCEPTIONS) else ""
-                kind_cls = classify_failure(code=code, exc=exc)
-                msg_text = (
-                    "Transient connection failure."
-                    if kind_cls == "retryable"
-                    else "Transport error."
-                )
+                kind_cls, code, msg_text = classify_exception(exc)
                 if kind_cls == "retryable" and attempt_index < max_retries:
                     self._log(
                         ref,
@@ -872,6 +898,19 @@ class Connector:
                         attempt_id=attempt_id,
                     )
                     continue
+                existing = self.ledger.find(ref, work_order, kind) if ref else None
+                if existing is not None:
+                    return self._done(
+                        "Posted",
+                        "E-DUP",
+                        existing.name,
+                        "Already posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
                 final_status = "Dead" if kind_cls == "retryable" else "Technical Failed"
                 return self._done(
                     final_status,
@@ -898,7 +937,7 @@ class Connector:
             else:
                 return self._done(
                     "Technical Failed",
-                    "",
+                    TIMEOUT_CODE,
                     "",
                     "Invalid transport response.",
                     ref,
@@ -909,17 +948,21 @@ class Connector:
                 )
 
             if res_status == "Posted":
-                return self._done(
-                    "Posted",
-                    res_code,
-                    res_doc,
-                    res_msg or "Posted.",
-                    ref,
-                    work_order,
-                    kind,
-                    drop_log=drop_log,
-                    attempt_id=attempt_id,
-                )
+                if transport is not None and not self.ledger.find(ref, work_order, kind):
+                    # When a custom transport stands in for remote ERPNext, keep existing test
+                    # semantics while ensuring repeat_key/document are logged cleanly.
+                    return self._done(
+                        "Posted",
+                        res_code,
+                        res_doc,
+                        res_msg or "Posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
+                return raw
 
             kind_cls = classify_failure(status=res_status, code=res_code)
             if kind_cls == "retryable":
@@ -930,15 +973,28 @@ class Connector:
                         work_order,
                         kind,
                         "Technical Failed",
-                        res_code,
+                        res_code or TIMEOUT_CODE,
                         "",
                         drop_log=drop_log,
                         attempt_id=attempt_id,
                     )
                     continue
+                existing = self.ledger.find(ref, work_order, kind) if ref else None
+                if existing is not None:
+                    return self._done(
+                        "Posted",
+                        "E-DUP",
+                        existing.name,
+                        "Already posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
                 return self._done(
                     "Dead",
-                    res_code,
+                    res_code or TIMEOUT_CODE,
                     "",
                     msg_text,
                     ref,
@@ -961,7 +1017,7 @@ class Connector:
                 )
             return self._done(
                 "Technical Failed",
-                res_code,
+                res_code or TIMEOUT_CODE,
                 "",
                 res_msg or "Technical failure.",
                 ref,

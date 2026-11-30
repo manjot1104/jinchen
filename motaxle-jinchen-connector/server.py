@@ -42,7 +42,12 @@ class Desk:
         self._retry_config = retry_config
         self.weight = weight
         self.log_path = log_path
-        self.connector = Connector(weight=self.weight, log_path=self.log_path, retry_config=self._retry_config)
+        self.connector = Connector(
+            weight=self.weight,
+            log_path=self.log_path,
+            retry_config=self._retry_config,
+            sleeper=lambda _s: None,
+        )
         self.attempts = [
             {
                 "id": row.attempt_id or row.ref,
@@ -124,7 +129,12 @@ class Desk:
                     pass
 
         path_to_use = self.log_path if cleared else None
-        self.connector = Connector(weight=self.weight, log_path=path_to_use, retry_config=self._retry_config)
+        self.connector = Connector(
+            weight=self.weight,
+            log_path=path_to_use,
+            retry_config=self._retry_config,
+            sleeper=lambda _s: None,
+        )
         # Item 12: Dropped self.connector.ledger._n = 0
         if cleared and self.connector.counter_path and self.connector.counter_path.exists():
             try:
