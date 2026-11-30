@@ -31,9 +31,21 @@ If the desk does not start:
 
 ## The two switches
 
-- **Switch A** stops stock posts. Issue, return, disposition and receipt files are logged as Queued and stay in `inbox/in/`. Confirmations, hold, resume and cancel are still processed. Turning Switch A off does not post the queue. Press **Read inbox** again to post it. A message sent from a desk button while Switch A is on is only logged, and nothing posts it later, so send it again.
-- **Switch B** stops the WO-2401 release. Release is refused while it is on.
+- **Switch A** stops stock posts (`issue`, `return`, `disposition`, and `receipt`). Messages are logged as `Queued` (inbox files stay in `inbox/in/`) and create 0 stock entries. Confirmations, hold, resume and cancel are still processed. **Warning: Turning Switch A off never auto-flushes or posts previously queued rows.** Only explicitly selected rows replayed manually (or inbox files re-read when Switch A is off) are posted.
+- **Switch B** stops the WO-2401 release independently of Switch A. Release is refused (`Stopped`, logged as `Business Rejected`) while Switch B is on; turning it off allows normal validated release without auto-releasing previously blocked records.
 - Neither switch calls Jinchen.
+
+### Switch audit and notifications
+
+- Every ON/OFF toggle of Switch A or Switch B requires an authenticated `actor` (anonymous toggles are rejected) and appends an audit record to `inbox/switch_audit.jsonl` with `event_id`, `switch` (`A`/`B`), `previous_state`, `new_state`, `actor`, timezone-aware `timestamp`, and scrubbed `reason`. A failed audit write prevents the switch state from changing.
+- Every successful toggle (both ON and OFF) notifies `Support`, `ERPNext Lead`, and `Tech Lead` in `inbox/switch_notifications.jsonl`. Delivery failures are surfaced on the Desk via `switch_notifications_warning` and retried without losing events.
+
+### E-WH selective replay acceptance flow
+
+1. Failed `E-WH` rows remain unposted in the log and appear on the **Exceptions** tab.
+2. Engage Switch A (`on`) so new stock postings queue safely without creating stock entries.
+3. Fix the warehouse mapping, disengage Switch A (`off`) — 0 queued rows are auto-posted.
+4. Explicitly select and replay only the target rows as `Support`; unselected `E-WH` / `Queued` rows remain unposted and preserve their original history.
 
 ## Replay a message
 
