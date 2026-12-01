@@ -7,6 +7,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from connector.retry import validate_retry_config
 from connector.poc import DEFAULT_WEIGHT, ConfigError, require_test_mode
 from connector.notifications import validate_notifications_config
 
@@ -21,9 +22,9 @@ CONFIG_PATH = PROJECT_ROOT / "config.json"
 def load_config(path=None):
     """Read config.json and refuse to continue unless test mode is clean.
 
-    Returns {"mode": ..., "live_password": ..., "weight": {...}}. The weight
-    block (US-081) is optional; a missing key takes DEFAULT_WEIGHT. Raises
-    ConfigError with the
+    Returns {"mode": ..., "live_password": ..., "weight": {...}, "retry": {...}}.
+    The weight (US-081) and retry (US-027) blocks are optional; missing keys
+    take DEFAULT_WEIGHT and DEFAULT_RETRY. Raises ConfigError with the
     sentences already in connector.poc when the mode is wrong or a live
     password is set in test mode. The password is never printed.
     """
@@ -44,6 +45,7 @@ def load_config(path=None):
         "mode": mode,
         "live_password": live_password,
         "weight": _weight(data.get("weight")),
+        "retry": validate_retry_config(data.get("retry")),
         "notifications": validate_notifications_config(data.get("notifications")),
     }
 

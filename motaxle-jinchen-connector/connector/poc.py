@@ -10,9 +10,20 @@ import json
 import math
 import os
 import re
+import time
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
+
+from connector.errors import ConfigError
+from connector.retry import (
+    AUTH_CODE,
+    TIMEOUT_CODE,
+    classify_failure,
+    is_transient_exception,
+    next_retry_delay,
+    validate_retry_config,
+)
 
 
 RAW = "Raw Material Store"
@@ -43,8 +54,7 @@ DECISION_WAREHOUSE = {
 }
 
 
-class ConfigError(Exception):
-    pass
+# ConfigError is defined in connector.errors and re-exported here for callers.
 
 
 NUMBER_FIELDS = ("qty", "completed", "rejected", "rework", "scrap")
@@ -313,10 +323,13 @@ class Connector:
     """Connector processes Jinchen messages against ERPNext stock.
     Note: not thread-safe; use external synchronization for concurrent calls.
     """
-    def __init__(self, mode="test", live_password="", weight=None, log_path=None, results_dir=None):
+    def __init__(self, mode="test", live_password="", weight=None, log_path=None, results_dir=None, retry_config=None, sleeper=None, fault_mode=""):
         require_test_mode(mode, live_password)
         self.mode = mode
         self.weight = _validate_connector_weight(weight)
+        self.retry_config = validate_retry_config(retry_config)
+        self.sleeper = sleeper or time.sleep
+        self.fault_mode = fault_mode or ""
         self.log_path = log_path
         self.ledger_path = Path(log_path).with_name("ledger.jsonl") if log_path else None
         self.counter_path = Path(log_path).with_name(".ste_counter") if log_path else None
@@ -737,7 +750,7 @@ class Connector:
         self._log(ref, work_order, kind, status, code, document, drop_log=drop_log, quantities=quantities, attempt_id=attempt_id, entry=entry)
         return Result(status, code, document, message)
 
-    def process(self, message, drop_log=False, attempt_id=""):
+    def process(self, message, drop_log=False, attempt_id="", transport=None):
         self._attempt_id = attempt_id
         self._message = None
         try:
@@ -821,10 +834,218 @@ class Connector:
                 return self._done("Business Rejected", "E-OP", "", "Operation is not on the demo route.", ref, work_order, kind, drop_log)
             if op is not None:
                 message["operation"] = op
-            return handler(message, drop_log)
+            return self._execute_with_retry(
+                handler,
+                message,
+                ref,
+                work_order,
+                kind,
+                transport=transport,
+                drop_log=drop_log,
+                attempt_id=attempt_id,
+            )
         finally:
             self._attempt_id = ""
             self._message = None
+
+    def _execute_with_retry(
+        self,
+        handler,
+        message,
+        ref,
+        work_order,
+        kind,
+        transport=None,
+        drop_log=False,
+        attempt_id="",
+    ):
+        key = _repeat_key(ref, work_order, kind, message)
+        # Dead rows require explicit Support replay (replay_of >= 0); E-AUTH and
+        # Business Rejected resends remain allowed once credentials/data are fixed.
+        if self._replay_of == -1 and key:
+            for old in reversed(self.log):
+                if old.repeat_key == key:
+                    if old.status == "Dead":
+                        # Return the refusal without appending another Dead row.
+                        return Result(
+                            "Dead",
+                            old.code,
+                            "",
+                            "Dead row requires Support replay.",
+                        )
+                    break
+
+        max_retries = self.retry_config["max_retries"]
+        for attempt_index in range(max_retries + 1):
+            if attempt_index > 0:
+                existing = self.ledger.find(ref, work_order, kind) if ref else None
+                if existing is not None:
+                    return self._done(
+                        "Posted",
+                        "E-DUP",
+                        existing.name,
+                        "Already posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
+                self.sleeper(next_retry_delay(self.retry_config, attempt_index - 1))
+
+            try:
+                if transport is not None:
+                    raw = transport(message)
+                elif self.fault_mode == "timeout_before_post":
+                    raise TimeoutError("Simulated timeout before posting.")
+                elif self.fault_mode == "auth_error":
+                    raw = Result("Technical Failed", AUTH_CODE, "", "Authentication with Jinchen failed.")
+                elif self.fault_mode == "timeout_after_post":
+                    raw = handler(message, drop_log)
+                    if attempt_index == 0 and raw.status == "Posted":
+                        raise TimeoutError("Simulated lost reply after posting.")
+                else:
+                    return handler(message, drop_log)
+            except Exception as exc:
+                if not is_transient_exception(exc):
+                    raise
+                if attempt_index < max_retries:
+                    self._log(
+                        ref,
+                        work_order,
+                        kind,
+                        "Technical Failed",
+                        TIMEOUT_CODE,
+                        "",
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
+                    continue
+                existing = self.ledger.find(ref, work_order, kind) if ref else None
+                if existing is not None:
+                    return self._done(
+                        "Posted",
+                        "E-DUP",
+                        existing.name,
+                        "Already posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
+                return self._done(
+                    "Dead",
+                    TIMEOUT_CODE,
+                    "",
+                    "Transient connection failure.",
+                    ref,
+                    work_order,
+                    kind,
+                    drop_log=drop_log,
+                    attempt_id=attempt_id,
+                )
+
+            if isinstance(raw, Result):
+                res_status = raw.status
+                res_code = raw.code
+                res_doc = raw.document
+                res_msg = raw.message
+            elif isinstance(raw, dict):
+                res_status = str(raw.get("status", ""))
+                res_code = str(raw.get("code", ""))
+                res_doc = str(raw.get("document", ""))
+                res_msg = str(raw.get("message", ""))
+            else:
+                return self._done(
+                    "Technical Failed",
+                    TIMEOUT_CODE,
+                    "",
+                    "Invalid transport response.",
+                    ref,
+                    work_order,
+                    kind,
+                    drop_log=drop_log,
+                    attempt_id=attempt_id,
+                )
+
+            if res_status == "Posted":
+                if transport is not None:
+                    return self._done(
+                        "Posted",
+                        res_code,
+                        res_doc,
+                        res_msg or "Posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
+                return raw
+
+            kind_cls = classify_failure(status=res_status, code=res_code)
+            if kind_cls == "retryable":
+                msg_text = res_msg or "Technical timeout."
+                if attempt_index < max_retries:
+                    self._log(
+                        ref,
+                        work_order,
+                        kind,
+                        "Technical Failed",
+                        res_code or TIMEOUT_CODE,
+                        "",
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
+                    continue
+                existing = self.ledger.find(ref, work_order, kind) if ref else None
+                if existing is not None:
+                    return self._done(
+                        "Posted",
+                        "E-DUP",
+                        existing.name,
+                        "Already posted.",
+                        ref,
+                        work_order,
+                        kind,
+                        drop_log=drop_log,
+                        attempt_id=attempt_id,
+                    )
+                return self._done(
+                    "Dead",
+                    res_code or TIMEOUT_CODE,
+                    "",
+                    msg_text,
+                    ref,
+                    work_order,
+                    kind,
+                    drop_log=drop_log,
+                    attempt_id=attempt_id,
+                )
+            if kind_cls == "business":
+                return self._done(
+                    "Business Rejected",
+                    res_code,
+                    "",
+                    res_msg or "Business rejected.",
+                    ref,
+                    work_order,
+                    kind,
+                    drop_log=drop_log,
+                    attempt_id=attempt_id,
+                )
+            return self._done(
+                "Technical Failed",
+                res_code or TIMEOUT_CODE,
+                "",
+                res_msg or "Technical failure.",
+                ref,
+                work_order,
+                kind,
+                drop_log=drop_log,
+                attempt_id=attempt_id,
+            )
 
     def _issue(self, message, drop_log):
         ref = message["id"]

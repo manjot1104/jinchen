@@ -62,6 +62,8 @@ Replay on the desk: **Send J-100 again**, **Send R-1 again** and **Send C-1 agai
 
 A replayed confirmation gives E-DUP (*Already confirmed. Not stored again.*) and is not stored a second time. It moves no stock.
 
+- **Retry and Dead status (US-027):** Only genuine network/connection errors (`ConnectionError`, `TimeoutError`, `socket.timeout`, `socket.gaierror`, `http.client.RemoteDisconnected`, `ssl.SSLError`, and `urllib.error.URLError` whose `.reason` is one of those network errors) and `E-TIMEOUT` are retried up to `max_retries` (default 5) with exponential backoff (`initial_delay_seconds` 1.0, `backoff_multiplier` 2.0, capped at 300 seconds per pause). Local `OSError`s (`FileNotFoundError`, `PermissionError`) and programming errors (`KeyError`, etc.) are not retried and propagate normally. Each failed intermediate attempt appends a `Technical Failed` (`E-TIMEOUT`) row, and exhausting all retries appends a `Dead` row that appears in **Exceptions** and the **Health** `Dead` count. Non-replay resends of a `Dead` row are refused without adding extra `Dead` rows; `Dead` rows are re-run via Support **Replay**. `E-AUTH` and `Business Rejected` rows are never auto-retried and can be resent once credentials or data are fixed. Fault injection (`fault_mode`) is test-only; the Desk uses the configured retry policy directly.
+
 ## Hold and cancel
 
 On the Work order screen:

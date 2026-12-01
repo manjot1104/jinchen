@@ -44,15 +44,24 @@ class Desk:
         weight=None,
         log_path=None,
         reload_config=None,
+        retry_config=None,
         notifications_config=None,
+        sleeper=None,
     ):
         self._fixed_weight = weight
         self._reload_config = (weight is None) if reload_config is None else bool(reload_config)
+        self._retry_config = retry_config
         self._notifications_config = notifications_config
+        self._sleeper = sleeper
         self._switch_lock = threading.Lock()
         self.weight = weight
         self.log_path = log_path
-        self.connector = Connector(weight=self.weight, log_path=self.log_path)
+        self.connector = Connector(
+            weight=self.weight,
+            log_path=self.log_path,
+            retry_config=self._retry_config,
+            sleeper=self._sleeper,
+        )
         self.attempts = [
             {
                 "id": row.attempt_id or row.ref,
@@ -133,6 +142,7 @@ class Desk:
             try:
                 loaded_cfg = load_config()
                 self.weight = loaded_cfg["weight"]
+                self._retry_config = loaded_cfg.get("retry")
                 self._notifications_config = loaded_cfg.get("notifications")
             except (ConfigError, OSError) as exc:
                 config_error = str(exc)
@@ -185,7 +195,12 @@ class Desk:
                     pass
 
         path_to_use = self.log_path if cleared else None
-        self.connector = Connector(weight=self.weight, log_path=path_to_use)
+        self.connector = Connector(
+            weight=self.weight,
+            log_path=path_to_use,
+            retry_config=self._retry_config,
+            sleeper=self._sleeper,
+        )
         # Item 12: Dropped self.connector.ledger._n = 0
         if cleared and self.connector.counter_path and self.connector.counter_path.exists():
             try:
@@ -1509,6 +1524,7 @@ def main():
         weight=config["weight"],
         log_path=LOG_PATH,
         reload_config=True,
+        retry_config=config.get("retry"),
         notifications_config=config.get("notifications"),
     )
     server = ThreadingHTTPServer((HOST, PORT), Handler)
