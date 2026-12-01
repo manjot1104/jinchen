@@ -7,6 +7,8 @@ replay of a Posted row returns the original document and posts nothing.
 
 from datetime import datetime
 
+from connector.error_catalogue import catalogue_action, catalogue_explanation
+
 # Rows a person has to look at. Posted, Queued, Sent and Replayed are not failures.
 FAILED_STATUSES = ("Business Rejected", "Technical Failed", "Dead")
 # Who may open a payload and replay a row. A planner may not.
@@ -66,6 +68,8 @@ def exception_list(connector, now=None):
             "qty": received.get("qty", ""),
             "uom": received.get("uom", ""),
             "code": row.code,
+            "explanation": catalogue_explanation(row.code),
+            "action": catalogue_action(row.code),
             "age_hours": age_hours(row.timestamp, now),
             "status": row.status,
             "attempts": row.attempts,

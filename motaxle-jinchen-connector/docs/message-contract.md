@@ -6,21 +6,26 @@ Every message is one JSON object. A file or a typed message that is not an objec
 
 ## Codes
 
-Eleven codes. E-CLOSED was added on 18 November 2026 (US-082, decision D-7 in [decisions.md](decisions.md)).
+Sixteen codes (US-028). Raw Jinchen replies are retained in `LogRow.payload` for Support debugging; the Stores Manager sees the catalogue code, explanation, and recommended action.
 
-| Code | Meaning |
-|---|---|
-| E-DUP | The same id, work order and kind was already applied. Status stays Posted and the first document is returned. For confirmations, the repeat key is id + work_order + operation, the document is empty, and a repeated confirmation logs without quantities. |
-| E-ITEM | Wrong or missing item, unknown kind, or a return against an issue that was not posted. |
-| E-UOM | Wrong unit. |
-| E-WH | Wrong warehouse on an issue. |
-| E-BATCH | Wrong heat or batch, or a receipt without an output batch. |
-| E-STOCK | Not enough free stock. |
-| E-QTY | Missing id or work order, a quantity that is not a number, zero or negative, or above what the order, the issue or the steel allows. |
-| E-OP | Operation not on the route, or resume on an order that is not on hold. |
-| E-REASON | Reason missing or not matching the decision, or scrap sent as a return. |
-| E-QC | A receipt aimed at Finished Goods Store. Good pieces wait in Final QC Hold. |
-| E-CLOSED | The work order is on hold or cancelled. |
+| Code | Retry | Meaning | Stores Manager action |
+|---|---|---|---|
+| E-DUP | No | The same id, work order and kind was already applied. Status stays Posted and the first document is returned. For confirmations, the repeat key is id + work_order + operation, the document is empty, and a repeated confirmation logs without quantities. | No action needed; verify the existing ERPNext document if reconciling. |
+| E-ITEM | No | Wrong or missing item, unknown kind, or a return against an issue that was not posted. | Check the item code, message kind, or referenced issue and resend corrected data. |
+| E-UOM | No | Wrong unit. | Correct the unit of measure to match the item and resend. |
+| E-WH | No | Wrong warehouse on an issue. | Fix the warehouse mapping and replay the failed row. |
+| E-BATCH | No | Wrong heat or batch, or a receipt without an output batch. | Verify the heat/batch number against the work order and resend. |
+| E-STOCK | No | Not enough free stock. | Check physical/ERPNext stock balance before replaying. |
+| E-QTY | No | Missing id or work order, a quantity that is not a number, zero or negative, or above what the order, the issue or the steel allows. | Correct the quantity or order allocation and resend. |
+| E-OP | No | Operation not on the route, or resume on an order that is not on hold. | Check the routing operation number or order hold state. |
+| E-REASON | No | Reason missing or not matching the decision, or scrap sent as a return. | Select a valid reason code matching the quality decision. |
+| E-QC | No | A receipt aimed at Finished Goods Store. Good pieces wait in Final QC Hold. | Receive into Final QC Hold and release quality inside ERPNext. |
+| E-BOM | No | Material or BOM reference does not match the work order's active BOM. | Check the work order BOM and component item before replaying. |
+| E-CLOSED | No | The work order is on hold or cancelled. | Resume the work order if on hold, or reset/re-issue if cancelled. |
+| E-SERIAL | No | Missing, duplicate, or invalid serial number for a serialized item. | Provide a unique valid serial number and replay. |
+| E-AMEND | No | Post-issue quantity or BOM amendment requires Planner review. | Escalate to the Planner to review and amend the work order. |
+| E-AUTH | No | Authentication with Jinchen failed; invalid credentials or token. | Escalate to Tech Lead/Support to update credentials (never retried automatically). |
+| E-TIMEOUT | Yes | Request to Jinchen timed out or the connection dropped. | Wait for automatic retries; if Dead, Support can replay once connectivity recovers. |
 
 ## Fields on every message
 

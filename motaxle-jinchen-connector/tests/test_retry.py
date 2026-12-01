@@ -413,12 +413,38 @@ class RetryIntegrationTests(unittest.TestCase):
         self.assertEqual(len(c.ledger.entries), 1)
 
     def test_19_catalogue_classification_matches_shared_catalogue(self):
-        self.assertEqual(classify_failure(status="Technical Failed", code="E-BOM"), "business")
-        self.assertEqual(classify_failure(status="Technical Failed", code="E-SERIAL"), "business")
-        self.assertEqual(classify_failure(status="Technical Failed", code="E-AMEND"), "business")
-        self.assertEqual(classify_failure(status="", code="E-DUP"), "posted")
-        self.assertEqual(classify_failure(status="Technical Failed", code="E-TIMEOUT"), "retryable")
-        self.assertEqual(classify_failure(status="Business Rejected", code="E-TIMEOUT"), "business")
+        import urllib.error
+        from connector import error_catalogue, retry
+
+        self.assertIs(retry.classify_failure, error_catalogue.classify_failure)
+        self.assertIs(retry.is_transient_exception, error_catalogue.is_transient_exception)
+        self.assertIs(retry.get_catalogue(), error_catalogue.ERROR_CATALOGUE)
+
+        # HTTP 503, 408, 429 are retryable; 401/403 auth; E-AUTH + ConnectionError stays auth
+        self.assertTrue(retry.is_transient_exception(urllib.error.HTTPError("http://x", 503, "Unavailable", {}, None)))
+        self.assertTrue(retry.is_transient_exception(urllib.error.HTTPError("http://x", 408, "Timeout", {}, None)))
+        self.assertTrue(retry.is_transient_exception(urllib.error.HTTPError("http://x", 429, "Rate Limit", {}, None)))
+        self.assertFalse(retry.is_transient_exception(urllib.error.HTTPError("http://x", 401, "Unauthorized", {}, None)))
+        self.assertFalse(retry.is_transient_exception(urllib.error.HTTPError("http://x", 403, "Forbidden", {}, None)))
+        self.assertEqual(retry.classify_failure(code="E-AUTH", exc=ConnectionError("drop")), "auth")
+
+        # All 16 catalogue codes match shared ERROR_CATALOGUE rules
+        for code, entry in error_catalogue.ERROR_CATALOGUE.items():
+            cls = retry.classify_failure(code=code)
+            if entry["retry"]:
+                self.assertEqual(cls, "retryable", code)
+            elif entry["status"] == "Posted":
+                self.assertEqual(cls, "posted", code)
+            elif entry["status"] == "Business Rejected":
+                self.assertEqual(cls, "business", code)
+            elif code == "E-AUTH":
+                self.assertEqual(cls, "auth", code)
+            else:
+                self.assertEqual(cls, "technical", code)
+
+        self.assertEqual(retry.classify_failure(status="Business Rejected", code="E-TIMEOUT"), "business")
+        self.assertFalse(retry.is_transient_exception(FileNotFoundError("missing")))
+        self.assertFalse(retry.is_transient_exception(PermissionError("denied")))
 
 
 if __name__ == "__main__":

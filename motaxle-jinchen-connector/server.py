@@ -21,8 +21,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from connector.poc import ConfigError, Connector, LOG_FILE_ERROR_MESSAGE
 import connector.inbox as inbox_folders
 from connector import exceptions as exception_view
-from connector.inbox import copy_samples, list_inbox, load_config, read_all
+from connector.inbox import STOCK_KINDS, copy_samples, list_inbox, load_config, read_all
 from connector.notifications import NotificationStore
+from connector.switches import SwitchAuditStore
 
 HOST = "127.0.0.1"
 PORT = 8765
@@ -38,12 +39,21 @@ LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "inbox", "lo
 
 
 class Desk:
-    def __init__(self, weight=None, log_path=None, reload_config=None, retry_config=None, notifications_config=None, sleeper=None):
+    def __init__(
+        self,
+        weight=None,
+        log_path=None,
+        reload_config=None,
+        retry_config=None,
+        notifications_config=None,
+        sleeper=None,
+    ):
         self._fixed_weight = weight
         self._reload_config = (weight is None) if reload_config is None else bool(reload_config)
         self._retry_config = retry_config
         self._notifications_config = notifications_config
         self._sleeper = sleeper
+        self._switch_lock = threading.Lock()
         self.weight = weight
         self.log_path = log_path
         self.connector = Connector(
@@ -62,8 +72,9 @@ class Desk:
             }
             for row in self.connector.log
         ]
-        self.switch_a = False
-        self.switch_b = False
+        self.switch_audit = self._build_switch_audit_store()
+        self.switch_a = self.switch_audit.switch_a
+        self.switch_b = self.switch_audit.switch_b
         self.released = any(
             getattr(row, "kind", "") == "release" and getattr(row, "status", "") == "Sent"
             for row in self.connector.log
@@ -101,6 +112,16 @@ class Desk:
             finally:
                 self._last_notification_eval = time.monotonic()
 
+    def _build_switch_audit_store(self):
+        if self.log_path:
+            base = Path(self.log_path).parent
+            return SwitchAuditStore(
+                audit_path=base / "switch_audit.jsonl",
+                mailbox_path=base / "notifications.jsonl",
+                clock=self.connector.clock,
+            )
+        return SwitchAuditStore(clock=self.connector.clock)
+
     def _take_log_error(self, text):
         if getattr(self.connector, "log_file_error", False):
             self.connector.log_file_error = False
@@ -108,6 +129,14 @@ class Desk:
         return text
 
     def reset(self):
+        if self.switch_a or self.switch_b:
+            return {
+                "id": "reset",
+                "status": "Refused",
+                "code": "",
+                "document": "",
+                "message": "Reset refused while Switch A or Switch B is on. Turn both switches off with an operator name before resetting.",
+            }
         config_error = None
         if self._reload_config:
             try:
@@ -179,8 +208,10 @@ class Desk:
             except OSError:
                 pass
         self.attempts = []
-        self.switch_a = False
-        self.switch_b = False
+        # Append-only switch audit and notification history are preserved across resets.
+        self.switch_audit = self._build_switch_audit_store()
+        self.switch_a = self.switch_audit.switch_a
+        self.switch_b = self.switch_audit.switch_b
         self.released = False
         if cleared and self.log_path:
             base = Path(self.log_path).parent
@@ -308,14 +339,28 @@ class Desk:
         self._evaluate_notifications()
         return row
 
-    def set_switch(self, name, on):
-        if name == "A":
-            self.switch_a = bool(on)
-        elif name == "B":
-            self.switch_b = bool(on)
-        else:
+    def set_switch(self, name, on, actor=None, reason=""):
+        if name not in ("A", "B"):
             return False
-        return True
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValueError("Authenticated actor is required to toggle a switch.")
+        with self._switch_lock:
+            prev_state = self.switch_a if name == "A" else self.switch_b
+            new_state = bool(on)
+            if prev_state == new_state:
+                return False
+            self.switch_audit.record_toggle(
+                name,
+                prev_state,
+                new_state,
+                actor=actor,
+                reason=reason,
+            )
+            if name == "A":
+                self.switch_a = new_state
+            else:
+                self.switch_b = new_state
+            return True
 
     def release(self):
         # US-082: a cancelled order stays cancelled, whoever presses Release.
@@ -365,6 +410,18 @@ class Desk:
 
     def replay(self, row, role):
         """Replay one log row for Support (US-029). A planner is refused."""
+        if not exception_view._allowed(role):
+            answer = exception_view.replay(self.connector, row, role)
+            return {"id": "replay", "status": "Refused", "code": "", "document": "", "message": answer["message"]}
+        target_row, _ = exception_view._row(self.connector, row)
+        if self.switch_a and target_row is not None and target_row.kind in STOCK_KINDS:
+            return {
+                "id": "replay",
+                "status": "Refused",
+                "code": "",
+                "document": "",
+                "message": "Switch A is on. Stock replay is blocked until Switch A is turned off.",
+            }
         answer = exception_view.replay(self.connector, row, role)
         if not answer["ok"]:
             return {"id": "replay", "status": "Refused", "code": "", "document": "", "message": answer["message"]}
@@ -380,6 +437,7 @@ class Desk:
         return result
 
     def payload(self, result=None):
+        self.switch_audit.flush_pending_notifications()
         self._evaluate_notifications(min_interval=self._eval_interval_seconds)
         connector = self.connector
         kg = connector.kg()
@@ -452,6 +510,11 @@ class Desk:
             "operations": operations,
             "switch_a": self.switch_a,
             "switch_b": self.switch_b,
+            "switch_last_changed": dict(self.switch_audit.last_changed),
+            "switch_audit": list(self.switch_audit.events[-100:]),
+            "switch_audit_count": len(self.switch_audit.events),
+            "switch_notifications": list(self.switch_audit.notifications[-100:]),
+            "switch_notifications_warning": "; ".join(self.switch_audit.warnings),
             "released": self.released,
             "order_state": self.connector.order_state.get("WO-2401", "open"),
             "result": result,
@@ -775,6 +838,8 @@ const bins = [["raw","Raw store","kg"],["wip","Forging WIP","kg"],["hold","QC ho
 let state = null;
 let view = "today";
 let lastLookup = null;
+let switchActorDraft = "";
+let switchReasonDraft = "";
 
 document.getElementById("nav").innerHTML = screens.map(function (name) {
   return '<button type="button" data-tab="' + name + '">' + titles[name] + "</button>";
@@ -849,14 +914,36 @@ function paint() {
     "</section></div>" +
     '<section class="panel" style="margin-top:12px"><h2>Switches</h2>' +
     '<p class="muted">Switch A stops stock posts and still writes the log. Turning it off does not post the queue. Switch B stops the release. Neither one calls Jinchen.</p>' +
+    '<p><label>Operator <input id="switch-actor" placeholder="Enter your name" style="width:140px"></label> ' +
+    '<label>Reason <input id="switch-reason" placeholder="Optional reason" style="width:200px"></label></p>' +
     '<p><button class="ghost" type="button" data-switch="A">Switch A is ' + (state.switch_a ? "on" : "off") + '</button> ' +
     '<button class="ghost" type="button" data-switch="B">Switch B is ' + (state.switch_b ? "on" : "off") + '</button> ' +
     '<button class="send" type="button" data-release="1">Release WO-2401</button></p>' +
+    '<p class="muted">Switch A last: ' + (state.switch_last_changed && state.switch_last_changed.A ? esc(state.switch_last_changed.A.actor + " @ " + state.switch_last_changed.A.timestamp) : "never") +
+    ' | Switch B last: ' + (state.switch_last_changed && state.switch_last_changed.B ? esc(state.switch_last_changed.B.actor + " @ " + state.switch_last_changed.B.timestamp) : "never") + '</p>' +
+    (state.switch_notifications_warning ? '<p class="muted">' + esc(state.switch_notifications_warning) + '</p>' : '') +
+    ((state.switch_audit || []).length
+      ? '<table><tr><th>Switch</th><th>From</th><th>To</th><th>Actor</th><th>Time</th><th>Reason</th></tr>' +
+        state.switch_audit.slice(-10).map(function (ev) {
+          return '<tr><td>' + esc(ev.switch) + '</td><td>' + (ev.previous_state ? 'on' : 'off') + '</td><td>' + (ev.new_state ? 'on' : 'off') +
+            '</td><td>' + esc(ev.actor) + '</td><td>' + esc(ev.timestamp) + '</td><td>' + esc(ev.reason || '-') + '</td></tr>';
+        }).join('') + '</table>'
+      : '') +
     '<p class="muted">' + (state.released ? "Release is recorded on this desk." : "Not released.") + "</p></section>" +
     '<section class="panel" style="margin-top:12px"><h2>Not on this desk</h2><ul class="plain">' +
     "<li>No call to Jinchen. The API document is not agreed, so these buttons are the local stand-in.</li>" +
     "<li>No purchase, invoice, dispatch, packing, or tool life.</li>" +
     "<li>No CAPA. Quality release of the hold stays a click inside ERPNext.</li></ul></section>";
+  const switchActorInput = document.getElementById("switch-actor");
+  const switchReasonInput = document.getElementById("switch-reason");
+  if (switchActorInput) {
+    switchActorInput.value = switchActorDraft;
+    switchActorInput.oninput = function (event) { switchActorDraft = event.target.value; };
+  }
+  if (switchReasonInput) {
+    switchReasonInput.value = switchReasonDraft;
+    switchReasonInput.oninput = function (event) { switchReasonDraft = event.target.value; };
+  }
 
   document.getElementById("view-order").innerHTML =
     '<section class="panel"><h2>WO-2401</h2><table>' +
@@ -967,12 +1054,12 @@ function paintExceptions() {
     '<p>Acting as <select id="replay-role">' + roleOptions + "</select></p>" +
     '<p class="muted">Posted rows are not listed. A row leaves the list once a replay posts it. Only Support can open the payload or replay.</p>' +
     (rows.length
-      ? "<table><tr><th>Work order</th><th>Message</th><th>Item and qty</th><th>Code</th><th>Age (h)</th><th>Status</th><th></th></tr>" +
+      ? "<table><tr><th>Work order</th><th>Message</th><th>Item and qty</th><th>Code</th><th>Explanation</th><th>Action</th><th>Age (h)</th><th>Status</th><th></th></tr>" +
         rows.map(function (row) {
           const qty = row.item ? esc(row.item) + " " + esc(row.qty) + " " + esc(row.uom) : "-";
           const age = row.age_hours === null ? "-" : esc(row.age_hours);
           return "<tr><td>" + esc(row.work_order || "-") + "</td><td>" + esc(row.message || "-") + "</td><td>" + qty +
-            "</td><td>" + esc(row.code) + "</td><td>" + age + "</td><td>" + esc(row.status) + "</td><td>" +
+            "</td><td>" + esc(row.code) + "</td><td>" + esc(row.explanation || "-") + "</td><td>" + esc(row.action || "-") + "</td><td>" + age + "</td><td>" + esc(row.status) + "</td><td>" +
             '<button type="button" data-payload="' + row.row + '">Payload</button> ' +
             '<button class="send" type="button" data-replay="' + row.row + '">Replay</button></td></tr>';
         }).join("") + "</table>"
@@ -1099,7 +1186,43 @@ async function copySamples() {
 
 async function toggleSwitch(name) {
   const on = name === "A" ? !state.switch_a : !state.switch_b;
-  state = await (await fetch("/api/switch", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({name: name, on: on})})).json();
+  const actorEl = document.getElementById("switch-actor");
+  const reasonEl = document.getElementById("switch-reason");
+  const actor = actorEl ? actorEl.value : switchActorDraft;
+  const reason = reasonEl ? reasonEl.value : switchReasonDraft;
+  switchActorDraft = actor;
+  switchReasonDraft = reason;
+  let resp = null;
+  let data = null;
+  try {
+    resp = await fetch("/api/switch", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({name: name, on: on, actor: actor, reason: reason})});
+    try {
+      data = await resp.json();
+    } catch (_parseErr) {
+      data = null;
+    }
+  } catch (netErr) {
+    state = Object.assign({}, state, {
+      result: {status: "Refused", code: "", message: "Network error while toggling switch: " + (netErr && netErr.message ? netErr.message : "request failed")}
+    });
+    paint();
+    return;
+  }
+  if (!resp.ok || !data || typeof data.switch_a !== "boolean") {
+    const errMsg = (data && data.error) || ("Switch toggle failed (HTTP " + resp.status + ").");
+    if (data && typeof data.switch_a === "boolean") {
+      state = Object.assign({}, data, {
+        result: {status: "Refused", code: "", message: errMsg}
+      });
+    } else {
+      state = Object.assign({}, state, {
+        result: {status: "Refused", code: "", message: errMsg}
+      });
+    }
+    paint();
+    return;
+  }
+  state = data;
   paint();
 }
 
@@ -1138,8 +1261,25 @@ document.body.addEventListener("click", function (event) {
 document.getElementById("reset").onclick = async function () {
   if (!window.confirm("Start WO-2401 again from 500 kg?")) return;
   lastLookup = null;
-  state = await (await fetch("/api/reset", {method:"POST"})).json();
-  show("today");
+  try {
+    const resp = await fetch("/api/reset", {method:"POST"});
+    const data = await resp.json();
+    if (!resp.ok) {
+      const errResult = data.result || {status: "Refused", code: "", message: data.error || "Reset refused."};
+      if (data && typeof data.switch_a === "boolean") {
+        state = Object.assign({}, data, {result: errResult});
+      } else {
+        state = Object.assign({}, state, {result: errResult});
+      }
+      paint();
+      return;
+    }
+    state = data;
+    show("today");
+  } catch (netErr) {
+    state = Object.assign({}, state, {result: {status: "Refused", code: "", message: "Network error during reset."}});
+    paint();
+  }
 };
 document.getElementById("m-kind").onchange = syncComposer;
 document.getElementById("log-filter").oninput = function () { if (state) paint(); };
@@ -1253,7 +1393,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/reset":
             with LOCK:
-                DESK.reset()
+                reset_res = DESK.reset()
+                if isinstance(reset_res, dict) and reset_res.get("status") == "Refused":
+                    payload = DESK.payload(reset_res)
+                    payload["error"] = reset_res["message"]
+                    self.send_json(payload, 409)
+                    return
                 payload = DESK.payload()
             self.send_json(payload)
             return
@@ -1292,9 +1437,34 @@ class Handler(BaseHTTPRequestHandler):
             except json.JSONDecodeError:
                 self.send_json({"error": "Bad JSON"}, 400)
                 return
+            actor = body.get("actor") if body.get("actor") is not None else self.headers.get("X-User")
+            reason = body.get("reason") or ""
+            if not isinstance(actor, str) or not actor.strip():
+                self.send_json({"error": "Authenticated actor is required to toggle a switch."}, 403)
+                return
+            name = body.get("name") or ""
+            if name not in ("A", "B"):
+                self.send_json({"error": "Unknown switch"}, 400)
+                return
             with LOCK:
-                if not DESK.set_switch(body.get("name") or "", bool(body.get("on"))):
-                    self.send_json({"error": "Unknown switch"}, 400)
+                try:
+                    ok = DESK.set_switch(
+                        name,
+                        bool(body.get("on")),
+                        actor=actor,
+                        reason=reason,
+                    )
+                except ValueError as exc:
+                    self.send_json({"error": str(exc)}, 403)
+                    return
+                except OSError as exc:
+                    self.send_json({"error": f"Switch audit failed: {exc}"}, 500)
+                    return
+                if not ok:
+                    state_word = "on" if bool(body.get("on")) else "off"
+                    payload = DESK.payload()
+                    payload["error"] = f"Switch {name} is already {state_word}."
+                    self.send_json(payload, 409)
                     return
                 payload = DESK.payload()
             self.send_json(payload)
