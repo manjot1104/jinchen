@@ -7,6 +7,8 @@ inbox/results/*
 inbox/log.jsonl
 inbox/.ste_counter
 inbox/ledger.jsonl
+inbox/switch_audit.jsonl
+inbox/switch_delivery.json
 inbox/notifications.jsonl
 inbox/notifications_state.json
 inbox/archive/
