@@ -6,7 +6,7 @@ What the Jinchen POC proved, what it taught us, and what is still between the PO
 
 ## In one paragraph
 
-The connector rules work on a laptop. Every message the floor sends (M4 to M8, with M10 riding on them) is checked, posted once, logged, and refused with a readable code when it is wrong, and nothing in the POC talks to Jinchen or to a live ERPNext site. 51 of the 91 stories are done. 30 stories need the ERPNext test site (Part B) or the Jinchen API pack, and the paper drafts need signatures; all of these are on hold until the client confirms the project. 7 stories are still open in the team, all of them connector work on the stand-in.
+The connector rules work on a laptop. Every message the floor sends (M4 to M8, with M10 riding on them) is checked, posted once, logged, and refused with a readable code when it is wrong, and nothing in the POC talks to Jinchen or to a live ERPNext site. 56 of the 91 stories are done. 30 stories need the ERPNext test site (Part B) or the Jinchen API pack, and the paper drafts need signatures; all of these are on hold until the client confirms the project. 2 stories are still open in the team (US-077 and US-083): both are built and merged, and only their Linear status is left.
 
 ## What the POC proved
 
@@ -41,14 +41,14 @@ Things the POC found that the plan did not say, and what we did about each.
 | F-7 | File handling differs by machine: Windows locks files, exFAT and network drives cannot hard-link, and a second mount cannot rename. | The inbox reserves one name, writes the result first, moves second, and never stops the batch after posting (PR #13). |
 | F-8 | Tests that touch the real inbox folders moved the user's own files. | Tests use a temporary folder, and CI fails if a test leaves a file in the inbox (US-091). |
 | F-9 | The same code was built twice in parallel pull requests, and each review found the same bugs again. | One pull request per story; closed duplicates (#18, #20). New work builds on the log, exception list and health view already on `main`. |
-| F-10 | Business codes and technical failures need different handling, and the log needs a time on every row. | 7 statuses and a timestamp on every row (US-025, US-029); retry only for technical failures (US-027, in review). |
+| F-10 | Business codes and technical failures need different handling, and the log needs a time on every row. | 7 statuses and a timestamp on every row (US-025, US-029); retry only for technical failures (US-027). |
 
 ## Where the stories stand
 
 | State | Stories | Meaning |
 |---|---|---|
-| Done | 52 | Built, tested and merged, and Done in Linear. |
-| Open | 6 | In Linear, not finished. Listed below. |
+| Done | 56 | Built, tested and merged, and Done in Linear. |
+| Open | 2 | In Linear, not finished. Listed below. |
 | On hold | 30 | Needs the ERPNext test site (Part B) or the Jinchen API pack. On hold until the client confirms the project. Not in Linear. |
 | Canceled | 3 | Cannot be done by the team in the POC, or not needed while it is a POC. |
 | **Total** | **91** | US-001 to US-091. |
@@ -57,11 +57,6 @@ Things the POC found that the plan did not say, and what we did about each.
 
 | Story | What is left | Owner |
 |---|---|---|
-| US-027 Retry and Dead status | PR #25: run the retries through the connector so each attempt is a log row. | Ananya |
-| US-031 Notification rules | PR #23: wire the rules to the log and the desk. | Ananya |
-| US-028 Error-code catalogue | 16-code catalogue (adds E-BOM, E-SERIAL, E-AMEND, E-AUTH and E-TIMEOUT), response mapping, retry classification and Desk Action column. US-027 and US-031 build on this list. | Ananya |
-| US-030 Switch audit and notice | Store who moved a switch and when, and notify. | Ananya |
-| US-053 Counts and log screens | Screens over the message log. | Ananya |
 | US-077, US-083 | Built and merged in PR #13. Only the Linear status is left. | Ananya |
 
 ## The scope gap for the full build
@@ -86,7 +81,7 @@ On hold until the client confirms the project; the request is drafted but not se
 
 Even before the pack arrives:
 
-- Retry (US-027) and the E-AUTH and E-TIMEOUT codes (US-028) can be built and tested only against the stand-in.
+- Retry (US-027) and the E-AUTH and E-TIMEOUT codes (US-028) are built, but tested only against the stand-in.
 
 ### 3. On hold: signatures
 
@@ -116,7 +111,7 @@ The floor walk (US-009) was canceled: it needs the factory floor. The interface 
 
 ## Recommended next steps
 
-1. US-028 is done; US-027 and US-031 build on its 16-code catalogue and the log on `main`. Then US-030 and US-053.
+1. All connector work on the stand-in is merged (US-027, US-028, US-030, US-031 and US-053). Only the Linear status of US-077 and US-083 is left.
 2. Keep everything in sections 1 to 3 on hold until the client confirms the project.
 3. Once it is confirmed: send the Jinchen API request, get the four Part B items (D-3), run the client demo from [poc-acceptance.md](poc-acceptance.md) and collect the signatures.
 4. When the test site arrives, start with US-015 to US-020 in that order, then US-026, then the inbound messages.
@@ -153,11 +148,11 @@ State is one of Done, Open, On hold or Canceled. "Linear" is the issue, or `-` w
 | US-024 | Connector as separate deployable unit with test/live-ready configuration | Must | Done | PRI-170 | - |
 | US-025 | Persistent message log | Must | Done | PRI-169 | - |
 | US-026 | Repeat rule against ERPNext stock entries with forced log failure | Must | On hold | - | Part B test site; on hold until the client confirms |
-| US-027 | Retry for technical failures and Dead status | Must | Open | PRI-168 | Ananya. PR #25, changes requested |
-| US-028 | Complete error-code catalogue | Must | Done | PRI-167 | Ananya. 16-code catalogue, mapping, retry classification, and Desk Action column |
+| US-027 | Retry for technical failures and Dead status | Must | Done | PRI-168 | Ananya. PR #25, merged 1 Dec |
+| US-028 | Complete error-code catalogue | Must | Done | PRI-167 | Ananya. PR #29, merged 1 Dec. 16-code catalogue, mapping, retry classification, and Desk Action column |
 | US-029 | Exception list, health view and replay | Must | Done | PRI-166 | - |
-| US-030 | Switch A and Switch B with audit and notification | Must | Open | PRI-165 | Ananya. Not started |
-| US-031 | Notification rules | Could | Open | PRI-164 | Ananya. PR #23, changes requested |
+| US-030 | Switch A and Switch B with audit and notification | Must | Done | PRI-165 | Ananya. PR #28, merged 1 Dec |
+| US-031 | Notification rules | Could | Done | PRI-164 | Ananya. PR #23, merged 30 Nov |
 | US-032 | M1 Item identity sent with the release | Must | On hold | - | Part B test site and Jinchen API pack; on hold until the client confirms |
 | US-033 | M2 BOM and routing sent with the release | Must | On hold | - | Part B test site and Jinchen API pack; on hold until the client confirms |
 | US-034 | M3 Work-order release and Jinchen number | Must | On hold | - | Part B test site and Jinchen API pack; on hold until the client confirms |
@@ -179,7 +174,7 @@ State is one of Done, Open, On hold or Canceled. "Linear" is the issue, or `-` w
 | US-050 | File-driven full walk and dropped-log case | Must | Done | PRI-129 | - |
 | US-051 | Daily difference report (Jinchen vs ERPNext) | Should | On hold | - | Part B test site and Jinchen API pack; on hold until the client confirms |
 | US-052 | BOM difference screen | Could | On hold | - | Part B test site and Jinchen API pack; on hold until the client confirms |
-| US-053 | Counts and message log screens | Could | Open | PRI-163 | Ananya. In progress, no PR yet |
+| US-053 | Counts and message log screens | Could | Done | PRI-163 | Ananya. PR #30, merged 1 Dec |
 | US-054 | Refusal tests for every issue, return, confirm, disposition and receipt code | Must | Done | PRI-130 | - |
 | US-055 | Bad-message example files and disk tests | Must | Done | PRI-131 | - |
 | US-056 | prove.py automated proof (TC-02 to TC-11) | Must | Done | PRI-132 | - |
