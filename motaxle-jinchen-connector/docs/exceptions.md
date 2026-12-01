@@ -12,6 +12,8 @@ Everything on this screen is read from the message log (see [message-log.md](mes
 | Message | The kind and Jinchen's id, for example `issue J-100`. |
 | Item and qty | Item, quantity and unit as received. |
 | Code | The error code, for example E-CLOSED. It can be read without opening the payload. |
+| Explanation | Plain-language meaning of the code from the catalogue. |
+| Action | Recommended Stores Manager or Support action from the catalogue. |
 | Age (h) | Hours since the failed attempt, to one decimal. `-` for a row written before rows carried a time. |
 | Status | Business Rejected, Technical Failed or Dead. |
 

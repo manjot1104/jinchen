@@ -309,7 +309,7 @@ class Doc(unittest.TestCase):
 
     def test_doc_lists_the_columns_roles_and_health(self):
         text = (PROJECT / "docs" / "exceptions.md").read_text(encoding="utf-8")
-        for column in ("Work order", "Message", "Item and qty", "Code", "Age (h)", "Status"):
+        for column in ("Work order", "Message", "Item and qty", "Code", "Explanation", "Action", "Age (h)", "Status"):
             self.assertIn(column, text)
         for phrase in ("Support", "Planner", "Last success", "Last failure", "Dead", "failed"):
             self.assertIn(phrase, text)

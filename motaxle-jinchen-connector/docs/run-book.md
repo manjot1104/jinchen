@@ -31,9 +31,23 @@ If the desk does not start:
 
 ## The two switches
 
-- **Switch A** stops stock posts. Issue, return, disposition and receipt files are logged as Queued and stay in `inbox/in/`. Confirmations, hold, resume and cancel are still processed. Turning Switch A off does not post the queue. Press **Read inbox** again to post it. A message sent from a desk button while Switch A is on is only logged, and nothing posts it later, so send it again.
-- **Switch B** stops the WO-2401 release. Release is refused while it is on.
+- **Switch A** stops stock posts (`issue`, `return`, `disposition`, and `receipt`). Messages are logged as `Queued` (inbox files stay in `inbox/in/`) and create 0 stock entries. Confirmations, hold, resume and cancel are still processed. **Warning: Turning Switch A off never auto-flushes or posts previously queued rows.** Only explicitly selected rows replayed manually (or inbox files re-read when Switch A is off) are posted.
+- **Switch B** stops the WO-2401 release independently of Switch A. Release is refused (`Stopped`, logged as `Business Rejected`) while Switch B is on; turning it off allows normal validated release without auto-releasing previously blocked records.
 - Neither switch calls Jinchen.
+
+### Switch audit and notifications
+
+- Every ON/OFF toggle of Switch A or Switch B requires an authenticated `actor` (anonymous toggles are rejected) and appends an audit record to `inbox/switch_audit.jsonl` with `event_id`, `switch` (`A`/`B`), `previous_state`, `new_state`, `actor`, timezone-aware `timestamp`, and scrubbed `reason`. A failed audit write prevents the switch state from changing, and same-state toggles are ignored without creating duplicate audit events.
+- Every successful toggle (both ON and OFF) notifies `Support`, `ERPNext Lead`, and `Tech Lead` in `inbox/notifications.jsonl`. Delivery failures are surfaced on the Desk via `switch_notifications_warning` and retried automatically on startup or `/api/state`.
+- Resetting the job is refused while Switch A or Switch B is ON, and append-only switch audit/notification files are preserved across resets.
+- While Switch A is ON, Support replay for stock-posting rows is also blocked without posting stock.
+
+### E-WH selective replay acceptance flow
+
+1. Failed `E-WH` rows remain unposted in the log and appear on the **Exceptions** tab.
+2. Engage Switch A (`on`) so new stock postings queue safely without creating stock entries.
+3. Fix the warehouse mapping, disengage Switch A (`off`) — 0 queued rows are auto-posted.
+4. Explicitly select and replay only the target rows as `Support`; unselected `E-WH` / `Queued` rows remain unposted and preserve their original history.
 
 ## Replay a message
 
@@ -64,3 +78,55 @@ On the Work order screen:
 ## Clean up after a run
 
 `inbox/in/`, `inbox/done/` and `inbox/results/` are local. Do not commit them. To start the inbox fresh, empty those three folders by hand; Copy samples only copies when `inbox/in/` holds no JSON file.
+
+## Notification rules
+
+The connector can generate notifications for unresolved failures and specific
+order events. Notification settings are optional and use these defaults:
+
+| Setting | Default |
+|---|---:|
+| Old failure threshold | 4 working hours |
+| Working hours | 09:00–17:00 |
+| Working days | Monday–Friday |
+| E-STOCK threshold | 3 events |
+
+### Notification triggers
+
+- **Old unresolved failure:** Notify Support and Stores Manager after the
+  configured number of working hours for failure statuses only
+  (`Business Rejected`, `Technical Failed`, `Dead`). `Posted` and `Sent` are
+  successful statuses, and `Queued` / `Replayed` do not generate failure
+  notifications.
+- **E-AMEND:** Notify Planner once for each eligible failure row.
+- **Repeated E-STOCK:** Notify Stores when the configured number of distinct
+  unsuppressed `E-STOCK` attempts (`event_id` if provided, or each non-replay
+  `E-STOCK` attempt at a distinct log position with `replay_of < 0`) occurs for
+  the same work order on the same date. Only Desk `Replay` rows
+  (`replay_of >= 0`) and repeated evaluation/polling of the same log row do not
+  count. Resending the same message creates a new non-replay log row and does
+  count unless suppressed by a matching later `Posted` row.
+- **Posted suppression:** Rows with status `Posted` do not generate
+  notifications, and a matching later `Posted` row (later in log order)
+  suppresses old-failure, E-AMEND, and E-STOCK notifications for that earlier
+  failure. An earlier `Posted` row does not suppress a later genuine failure.
+
+### Delivery and safety
+
+- Notifications contain safe metadata only, with secret-like tokens in
+  identifiers masked. Raw payload text and secrets are never included.
+- Notification keys include record kind/operation (falling back to `attempt_id`
+  when ID is empty) to prevent duplicate or colliding alerts.
+- Sent notification state (`inbox/notifications_state.json`) and append-only
+  JSONL mailbox (`inbox/notifications.jsonl`) persist across restarts under the
+  gitignored `inbox/` directory, and are surfaced on the Desk Exceptions view.
+- A notification is marked as sent only after mailbox delivery succeeds, and
+  mailbox entries are also restored into `sent_keys` on restart.
+
+### Configuration
+
+The optional `notifications` configuration block supports:
+`old_failure_working_hours`, `work_start_hour`, `work_end_hour`,
+`working_weekdays`, and `estock_threshold`.
+
+Invalid notification settings are rejected during configuration validation.

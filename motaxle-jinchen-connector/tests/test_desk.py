@@ -58,7 +58,7 @@ def disposition(ref, decision, qty, reason):
 class DeskTests(unittest.TestCase):
     def test_switch_b_on_blocks_release(self):
         desk = Desk()
-        desk.set_switch("B", True)
+        desk.set_switch("B", True, actor="test-operator")
 
         result = desk.release()
 
@@ -68,7 +68,7 @@ class DeskTests(unittest.TestCase):
 
     def test_switch_b_off_records_local_release(self):
         desk = Desk()
-        desk.set_switch("B", False)
+        desk.set_switch("B", False, actor="test-operator")
 
         result = desk.release()
 
