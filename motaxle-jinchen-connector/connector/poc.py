@@ -333,6 +333,8 @@ class Connector:
         self.log_path = log_path
         self.ledger_path = Path(log_path).with_name("ledger.jsonl") if log_path else None
         self.counter_path = Path(log_path).with_name(".ste_counter") if log_path else None
+        self.jinchen_status_path = Path(log_path).with_name("jinchen_status.json") if log_path else None
+        self.last_jinchen_call = ""
         self.results_dir = results_dir
         if self.log_path:
             Path(self.log_path).parent.mkdir(parents=True, exist_ok=True)
@@ -353,11 +355,48 @@ class Connector:
         self._replay_of = -1
         self._seed()
         self._load_ste_counter()
+        self._load_jinchen_status()
         self._load_ledger()
         self._load_log()
         self._scan_results()
         if self.ledger._n > 0:
             self._persist_ste_counter(self.ledger._n)
+
+    def _load_jinchen_status(self):
+        if self.jinchen_status_path and self.jinchen_status_path.exists():
+            try:
+                data = json.loads(self.jinchen_status_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and isinstance(data.get("last_jinchen_call"), str):
+                    self.last_jinchen_call = data["last_jinchen_call"]
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+                pass
+
+    def record_jinchen_call(self, success, timestamp=None):
+        """Record an outbound call to Jinchen; only successful calls update the timestamp."""
+        if not success:
+            return self.last_jinchen_call
+        if timestamp is not None:
+            dt = timestamp if isinstance(timestamp, datetime) else datetime.fromisoformat(
+                str(timestamp).strip()[:-1] + "+00:00"
+                if str(timestamp).strip().endswith("Z")
+                else str(timestamp).strip()
+            )
+        else:
+            dt = self.clock()
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        stamp = dt.isoformat(timespec="seconds")
+        self.last_jinchen_call = stamp
+        if self.jinchen_status_path:
+            try:
+                self.jinchen_status_path.parent.mkdir(parents=True, exist_ok=True)
+                self.jinchen_status_path.write_text(
+                    json.dumps({"last_jinchen_call": stamp}) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+        return stamp
 
     @property
     def confirmations(self):
